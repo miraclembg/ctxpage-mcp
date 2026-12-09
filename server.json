@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.miraclembg/ctxpage-mcp",
+  "title": "ctxpage-mcp",
+  "description": "Local Rust MCP server for disk-backed paging, BM25+ search, HAR/SQLite/Parquet/PDF & memory.",
+  "websiteUrl": "https://github.com/miraclembg/ctxpage-mcp",
+  "repository": {
+    "url": "https://github.com/miraclembg/ctxpage-mcp",
+    "source": "github"
+  },
+  "version": "1.1.2",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "ctxpage-mcp",
+      "version": "1.1.2",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CTXPAGE_DIR",
+          "description": "Optional custom storage directory (default: ~/.ctxpage)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CTXPAGE_REDACT_SECRETS",
+          "description": "Set to 1 to mask high-confidence secrets before writing to disk or returning slices",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CTXPAGE_MAX_MB",
+          "description": "Optional maximum store size in MiB for automatic garbage collection",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CTXPAGE_TTL",
+          "description": "Optional retention TTL for automatic garbage collection (e.g. 7d, 24h)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

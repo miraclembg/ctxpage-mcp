@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2 - 2026-12-09
+
+- Added Official MCP Registry metadata (`server.json`, visible `mcp-name: io.github.miraclembg/ctxpage-mcp` verification marker in `README.md`, and `.github/workflows/publish-mcp-registry.yml` using GitHub OIDC).
+- Added Glama ownership descriptor (`glama.json`), Smithery configuration (`smithery.yaml`), and a minimal multi-stage `Dockerfile` for online MCP inspection and containerized local runs.
+- Published official Homebrew tap (`miraclembg/homebrew-tap`: `brew install miraclembg/tap/ctxpage-mcp`).
+
 ## 1.1.1 - 2026-12-09
 
 - **Binary inspector hardening (`src/inspect.rs`):**

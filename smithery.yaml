@@ -1,0 +1,28 @@
+# Smithery configuration: https://smithery.ai/docs/config#smitheryyaml
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      redactSecrets:
+        type: boolean
+        default: false
+        description: Mask high-confidence secrets before writing to disk or returning slices.
+      maxMb:
+        type: number
+        description: Optional maximum disk store size in MiB for automatic garbage collection.
+      ttl:
+        type: string
+        description: Optional page retention TTL (e.g. 7d, 24h).
+  commandFunction: |-
+    (config) => {
+      const env = {};
+      if (config.redactSecrets) env.CTXPAGE_REDACT_SECRETS = "1";
+      if (config.maxMb !== undefined && config.maxMb !== null) env.CTXPAGE_MAX_MB = String(config.maxMb);
+      if (config.ttl) env.CTXPAGE_TTL = String(config.ttl);
+      return {
+        command: "ctxpage-mcp",
+        args: [],
+        env,
+      };
+    }

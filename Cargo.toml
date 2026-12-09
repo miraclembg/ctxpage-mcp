@@ -1,6 +1,6 @@
 [package]
 name = "ctxpage-mcp"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -11,7 +11,7 @@ readme = "README.md"
 description = "Local MCP server and CLI in safe Rust for disk-backed paging, BM25+ search, HAR/SQLite/Parquet/PDF inspection, and session checkpoints."
 keywords = ["mcp", "llm", "context", "paging", "bm25"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/*", "examples/*", "scripts/*", "docs/*", "Formula/*"]
+exclude = [".github/*", "examples/*", "scripts/*", "docs/*", "Formula/*", "Dockerfile", "glama.json", "smithery.yaml", "server.json"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"

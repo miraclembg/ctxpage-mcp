@@ -31,7 +31,13 @@ Prebuilt binary (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, verifies `S
 curl -fsSL https://raw.githubusercontent.com/miraclembg/ctxpage-mcp/main/scripts/install-release.sh | sh
 ```
 
-Pin a specific release or target directory with `VERSION=v1.1.1` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases), and a Homebrew formula is included at [Formula/ctxpage-mcp.rb](Formula/ctxpage-mcp.rb).
+Pin a specific release or target directory with `VERSION=v1.1.2` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases).
+
+Via Homebrew (macOS & Linux):
+
+```bash
+brew install miraclembg/tap/ctxpage-mcp
+```
 
 Via `cargo-binstall` (prebuilt binary) or [crates.io](https://crates.io/crates/ctxpage-mcp) (Rust 1.85+):
 
@@ -255,6 +261,13 @@ As the small-file rows show, paging has fixed overhead (summary + search snippet
 - HTTP transport is off by default; bind to `127.0.0.1` or use `--auth-token` (constant-time Bearer check, 30s socket timeouts, bounded headers, and `Origin` DNS-rebinding rejection).
 - Secret redaction is pattern-based and defense-in-depth (`--redact-secrets` / `redact: true`); custom internal secret formats should still be scrubbed before sharing outside trusted machines.
 - Details in [SECURITY.md](SECURITY.md), [docs/SPEC.md](docs/SPEC.md), and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Registry & links
+
+- Official MCP Registry: `mcp-name: io.github.miraclembg/ctxpage-mcp`
+- crates.io: [crates.io/crates/ctxpage-mcp](https://crates.io/crates/ctxpage-mcp)
+- Homebrew tap: [miraclembg/homebrew-tap](https://github.com/miraclembg/homebrew-tap)
+- Spec & security: [docs/SPEC.md](docs/SPEC.md), [SECURITY.md](SECURITY.md)
 
 ## License
 
