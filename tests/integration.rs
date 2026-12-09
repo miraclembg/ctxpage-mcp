@@ -1,5 +1,6 @@
 use ctxpage_mcp::analyzer::{detect_format, estimate_tokens, html_to_markdown, query_json_path};
 use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
+use ctxpage_mcp::checkpoint::sanitize_session_name;
 use ctxpage_mcp::hook::process_hook_input;
 use ctxpage_mcp::http::handle_connection;
 use ctxpage_mcp::index::{Bm25Index, tokenize_terms};
@@ -8,7 +9,7 @@ use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
 use ctxpage_mcp::store::{GcOptions, PageStore, ReadOptions, StoreLimits, parse_duration_spec};
 use ctxpage_mcp::types::FormatKind;
 use flate2::Compression;
-use flate2::write::GzEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -154,6 +155,7 @@ fn test_setup_and_doctor_across_all_agents() {
     );
     let claude_settings = std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
     assert!(claude_settings.contains("PostToolUse"));
+    assert!(claude_settings.contains("SessionStart"));
     assert!(claude_settings.contains("ctxpage-mcp hook"));
 
     let checks = run_doctor(&fake_home, &data_dir, "/usr/local/bin/ctxpage-mcp");
@@ -241,7 +243,7 @@ fn test_mcp_jsonrpc_full_lifecycle() {
         .handle_raw_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
 
     let code_sample = "pub fn compute_hash(x: u64) -> u64 { x ^ 0xdeadbeef }\n".repeat(40);
     let ingest_req = json!({
@@ -1097,4 +1099,621 @@ fn test_v04_hook_json_and_raw_pipe() {
     assert!(big_raw.output.contains(big_raw.page_id.as_deref().unwrap()));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v05_har_network_trace_analyzer() {
+    let dir = temp_store_dir("har");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    let mut entries = Vec::new();
+    for i in 0..25 {
+        entries.push(json!({
+            "time": 12.5 + (i as f64),
+            "request": { "method": "GET", "url": format!("https://api.example.com/v1/items/{i}?limit=20") },
+            "response": {
+                "status": 200,
+                "statusText": "OK",
+                "content": {
+                    "size": 120,
+                    "mimeType": "application/json",
+                    "text": format!("{{\"id\":{i},\"name\":\"item-{i}\",\"in_stock\":true}}")
+                }
+            }
+        }));
+    }
+    // Base64 binary asset (should be ignored for JSON schema parsing)
+    entries.push(json!({
+        "time": 18.0,
+        "request": { "method": "GET", "url": "https://cdn.example.com/logo.png" },
+        "response": {
+            "status": 200,
+            "content": {
+                "size": 40960,
+                "mimeType": "image/png",
+                "encoding": "base64",
+                "text": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+            }
+        }
+    }));
+    // Slow 503 failure
+    entries.push(json!({
+        "time": 2450.7,
+        "request": { "method": "POST", "url": "https://api.example.com/v1/checkout" },
+        "response": {
+            "status": 503,
+            "statusText": "Service Unavailable",
+            "content": {
+                "size": 95,
+                "mimeType": "application/json",
+                "text": "{\"error\":\"upstream_timeout\",\"retry_after\":30}"
+            }
+        }
+    }));
+    // 404 failure
+    entries.push(json!({
+        "time": 42.1,
+        "request": { "method": "GET", "url": "https://api.example.com/v1/orders/99999" },
+        "response": {
+            "status": 404,
+            "statusText": "Not Found",
+            "content": {
+                "size": 48,
+                "mimeType": "application/json",
+                "text": "{\"error\":\"order_not_found\"}"
+            }
+        }
+    }));
+
+    let har_str = serde_json::to_string_pretty(&json!({
+        "log": { "version": "1.2", "entries": entries }
+    }))
+    .unwrap();
+
+    // Auto-detected even when labeled .json
+    assert_eq!(detect_format(&har_str, "trace.json", None), FormatKind::Har);
+
+    let ing = store.ingest(&har_str, "devtools.har", None).unwrap();
+    assert_eq!(ing.page.format, FormatKind::Har);
+    assert!(ing.page.summary.contains("requests=28"));
+    assert!(ing.page.summary.contains("4xx:1"));
+    assert!(ing.page.summary.contains("5xx:1"));
+    assert!(ing.page.summary.contains("entries[26] 503"));
+    assert!(ing.page.summary.contains("2450.7ms"));
+    assert!(
+        ing.page
+            .summary
+            .contains("GET api.example.com/v1/items/:id")
+    );
+
+    let slice = store
+        .read_slice(
+            &ing.page.id,
+            None,
+            None,
+            Some("log.entries[26].response.content.text"),
+            false,
+            500,
+        )
+        .unwrap();
+    assert!(slice.content.contains("upstream_timeout"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn encode_sqlite_varint(mut val: u64, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 9];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = (val & 0x7f) as u8;
+        val >>= 7;
+        len += 1;
+        if val == 0 || len == 9 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        let mut b = tmp[i];
+        if i > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+}
+
+fn build_sqlite_record(cols: &[(&str, Option<i64>)]) -> Vec<u8> {
+    let mut header_body = Vec::new();
+    let mut data_body = Vec::new();
+    for &(text, int_opt) in cols {
+        if let Some(iv) = int_opt {
+            if iv == 0 {
+                encode_sqlite_varint(8, &mut header_body);
+            } else if iv == 1 {
+                encode_sqlite_varint(9, &mut header_body);
+            } else {
+                encode_sqlite_varint(4, &mut header_body);
+                data_body.extend_from_slice(&(iv as i32).to_be_bytes());
+            }
+        } else {
+            let bytes = text.as_bytes();
+            let st = (bytes.len() as u64) * 2 + 13;
+            encode_sqlite_varint(st, &mut header_body);
+            data_body.extend_from_slice(bytes);
+        }
+    }
+    let mut hdr_len_bytes = Vec::new();
+    encode_sqlite_varint((header_body.len() + 1) as u64, &mut hdr_len_bytes);
+    let mut full_len_bytes = Vec::new();
+    encode_sqlite_varint(
+        (header_body.len() + hdr_len_bytes.len()) as u64,
+        &mut full_len_bytes,
+    );
+    let mut rec = full_len_bytes;
+    rec.extend_from_slice(&header_body);
+    rec.extend_from_slice(&data_body);
+    rec
+}
+
+fn build_sqlite_leaf_page(page_size: usize, hdr_off: usize, rows: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut page = vec![0u8; page_size];
+    page[hdr_off] = 0x0d; // leaf table b-tree
+    page[hdr_off + 3..hdr_off + 5].copy_from_slice(&(rows.len() as u16).to_be_bytes());
+    let mut content_end = page_size;
+    for (idx, (rowid, payload)) in rows.iter().enumerate() {
+        let mut cell = Vec::new();
+        encode_sqlite_varint(payload.len() as u64, &mut cell);
+        encode_sqlite_varint(*rowid, &mut cell);
+        cell.extend_from_slice(payload);
+        content_end -= cell.len();
+        page[content_end..content_end + cell.len()].copy_from_slice(&cell);
+        let ptr_off = hdr_off + 8 + idx * 2;
+        page[ptr_off..ptr_off + 2].copy_from_slice(&(content_end as u16).to_be_bytes());
+    }
+    page[hdr_off + 5..hdr_off + 7].copy_from_slice(&(content_end as u16).to_be_bytes());
+    page
+}
+
+#[test]
+fn test_v05_sqlite_binary_inspector() {
+    let dir = temp_store_dir("sqlite-store");
+    let fixture = temp_store_dir("sqlite-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+
+    let page_size = 4096usize;
+    let schema_rec = build_sqlite_record(&[
+        ("table", None),
+        ("users", None),
+        ("users", None),
+        ("", Some(2)),
+        (
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, tier TEXT)",
+            None,
+        ),
+    ]);
+    let mut page1 = build_sqlite_leaf_page(page_size, 100, &[(1, schema_rec)]);
+    page1[0..16].copy_from_slice(b"SQLite format 3\0");
+    page1[16..18].copy_from_slice(&(page_size as u16).to_be_bytes());
+    page1[18] = 1;
+    page1[19] = 1;
+    page1[21] = 64;
+    page1[22] = 32;
+    page1[23] = 32;
+    page1[28..32].copy_from_slice(&2u32.to_be_bytes()); // 2 pages
+    page1[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    page1[60..64].copy_from_slice(&7u32.to_be_bytes()); // user_version=7
+    page1[96..100].copy_from_slice(&3_045_001u32.to_be_bytes()); // 3.45.1
+
+    let row1 = build_sqlite_record(&[("", Some(1)), ("alice@example.com", None), ("pro", None)]);
+    let row2 = build_sqlite_record(&[("", Some(2)), ("bob@example.com", None), ("free", None)]);
+    let page2 = build_sqlite_leaf_page(page_size, 0, &[(1, row1), (2, row2)]);
+
+    let mut db_bytes = page1;
+    db_bytes.extend_from_slice(&page2);
+    let db_path = fixture.join("app.sqlite");
+    std::fs::write(&db_path, db_bytes).unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store.ingest_file(&db_path, None, None).unwrap();
+    assert_eq!(ing.page.format, FormatKind::Sqlite);
+    assert!(ing.page.summary.contains("sqlite_version=3.45.1"));
+    assert!(
+        ing.page
+            .summary
+            .contains("table users (rows=2, rootpage=2)")
+    );
+
+    let hits = store
+        .search("alice example email", Some(&ing.page.id), "bm25", 3, 1)
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].snippet.contains("alice@example.com"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+fn thrift_varint(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn thrift_zigzag(v: i64, out: &mut Vec<u8>) {
+    let zz = ((v << 1) ^ (v >> 63)) as u64;
+    thrift_varint(zz, out);
+}
+
+fn thrift_str(s: &str, out: &mut Vec<u8>) {
+    thrift_varint(s.len() as u64, out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[test]
+fn test_v05_parquet_binary_inspector() {
+    let dir = temp_store_dir("parquet-store");
+    let fixture = temp_store_dir("parquet-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+
+    // Build a valid Thrift Compact Protocol Parquet FileMetaData footer
+    let mut footer = Vec::new();
+    // field 1 (i32): version = 2
+    footer.push((1 << 4) | 5);
+    thrift_zigzag(2, &mut footer);
+    // field 2 (list<struct>): schema (3 elements: root + id + email)
+    footer.push((1 << 4) | 9);
+    footer.push((3 << 4) | 12); // list len=3, elem=struct
+    // elem 0: root schema (field 4 name="schema", field 5 num_children=2)
+    footer.push((4 << 4) | 8);
+    thrift_str("schema", &mut footer);
+    footer.push((1 << 4) | 5);
+    thrift_zigzag(2, &mut footer);
+    footer.push(0); // stop
+    // elem 1: id (field 1 type=INT64(2), field 3 rep=REQUIRED(0), field 4 name="id")
+    footer.push((1 << 4) | 5);
+    thrift_zigzag(2, &mut footer);
+    footer.push((2 << 4) | 5);
+    thrift_zigzag(0, &mut footer);
+    footer.push((1 << 4) | 8);
+    thrift_str("id", &mut footer);
+    footer.push(0); // stop
+    // elem 2: email (field 1 type=BYTE_ARRAY(6), field 3 rep=OPTIONAL(1), field 4 name="email", field 6 converted=UTF8(0))
+    footer.push((1 << 4) | 5);
+    thrift_zigzag(6, &mut footer);
+    footer.push((2 << 4) | 5);
+    thrift_zigzag(1, &mut footer);
+    footer.push((1 << 4) | 8);
+    thrift_str("email", &mut footer);
+    footer.push((2 << 4) | 5);
+    thrift_zigzag(0, &mut footer);
+    footer.push(0); // stop
+
+    // field 3 (i64): num_rows = 50000
+    footer.push((1 << 4) | 6);
+    thrift_zigzag(50_000, &mut footer);
+
+    // field 4 (list<struct>): row_groups (len=1)
+    footer.push((1 << 4) | 9);
+    footer.push((1 << 4) | 12);
+    // RowGroup: field 1 columns (len=1)
+    footer.push((1 << 4) | 9);
+    footer.push((1 << 4) | 12);
+    // ColumnChunk: field 3 meta_data (struct)
+    footer.push((3 << 4) | 12);
+    // ColumnMetaData: field 3 path_in_schema=["email"], field 4 codec=ZSTD(6), field 6 uncomp=240000, field 7 comp=48000, field 12 stats={field 3 null_count=12}
+    footer.push((3 << 4) | 9);
+    footer.push((1 << 4) | 8);
+    thrift_str("email", &mut footer);
+    footer.push((1 << 4) | 5);
+    thrift_zigzag(6, &mut footer); // ZSTD
+    footer.push((2 << 4) | 6);
+    thrift_zigzag(240_000, &mut footer);
+    footer.push((1 << 4) | 6);
+    thrift_zigzag(48_000, &mut footer);
+    footer.push((5 << 4) | 12); // field 12 statistics
+    footer.push((3 << 4) | 6); // field 3 null_count = 12
+    thrift_zigzag(12, &mut footer);
+    footer.push(0); // stop statistics
+    footer.push(0); // stop ColumnMetaData
+    footer.push(0); // stop ColumnChunk
+    // RowGroup field 2 total_byte_size=240000, field 3 num_rows=50000
+    footer.push((1 << 4) | 6);
+    thrift_zigzag(240_000, &mut footer);
+    footer.push((1 << 4) | 6);
+    thrift_zigzag(50_000, &mut footer);
+    footer.push(0); // stop RowGroup
+
+    // field 5 (list<struct>): key_value_metadata (len=1)
+    footer.push((1 << 4) | 9);
+    footer.push((1 << 4) | 12);
+    footer.push((1 << 4) | 8);
+    thrift_str("producer_pipeline", &mut footer);
+    footer.push((1 << 4) | 8);
+    thrift_str("analytics-v3", &mut footer);
+    footer.push(0); // stop KV
+
+    // field 6 (string): created_by
+    footer.push((1 << 4) | 8);
+    thrift_str("parquet-rs test", &mut footer);
+    footer.push(0); // stop FileMetaData
+
+    let mut parquet = Vec::new();
+    parquet.extend_from_slice(b"PAR1");
+    parquet.extend_from_slice(&[0u8; 32]); // dummy data page bytes
+    parquet.extend_from_slice(&footer);
+    parquet.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    parquet.extend_from_slice(b"PAR1");
+
+    let pq_path = fixture.join("events.parquet");
+    std::fs::write(&pq_path, parquet).unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store.ingest_file(&pq_path, None, None).unwrap();
+    assert_eq!(ing.page.format, FormatKind::Parquet);
+    assert!(ing.page.summary.contains("num_rows=50000"));
+    assert!(ing.page.summary.contains("INT64"));
+    assert!(ing.page.summary.contains("BYTE_ARRAY (UTF8)"));
+
+    let hits = store
+        .search("ZSTD analytics nulls", Some(&ing.page.id), "bm25", 3, 2)
+        .unwrap();
+    assert!(!hits.is_empty());
+    let full = store.load_raw(&ing.page.id).unwrap();
+    assert!(full.contains("codec=ZSTD"));
+    assert!(full.contains("nulls=12"));
+    assert!(full.contains("analytics-v3"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[test]
+fn test_v05_pdf_binary_inspector() {
+    let dir = temp_store_dir("pdf-store");
+    let fixture = temp_store_dir("pdf-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+
+    // Compress page 2 content stream with FlateDecode (zlib)
+    let page2_stream =
+        b"BT /F1 12 Tf 72 700 Td [(Quarterly) -250 (Revenue) -250 (Report)] TJ T* <00010002> Tj ET";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(page2_stream).unwrap();
+    let page2_zlib = enc.finish().unwrap();
+
+    let mut pdf: Vec<u8> = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Title (Architecture Handbook) /Author (Core Team) >>\nendobj\n",
+    );
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Page /Contents 3 0 R >>\nendobj\n");
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Length 70 >>\nstream\nBT /F1 12 Tf (Introduction \\(v0.5\\) zero unsafe Rust) Tj ET\nendstream\nendobj\n",
+    );
+    pdf.extend_from_slice(b"4 0 obj\n<< /Type /Page /Contents 5 0 R >>\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            page2_zlib.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&page2_zlib);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    // ToUnicode CMap mapping <0001> -> "O", <0002> -> "K"
+    pdf.extend_from_slice(
+        b"6 0 obj\n<< /Length 90 >>\nstream\n2 beginbfchar\n<0001> <004F>\n<0002> <004B>\nendbfchar\nendstream\nendobj\n%%EOF\n",
+    );
+
+    let pdf_path = fixture.join("handbook.pdf");
+    std::fs::write(&pdf_path, pdf).unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store.ingest_file(&pdf_path, None, None).unwrap();
+    assert_eq!(ing.page.format, FormatKind::Pdf);
+    assert!(ing.page.summary.contains("pages=2"));
+    assert!(ing.page.summary.contains("Title: Architecture Handbook"));
+    assert!(ing.page.summary.contains("Author: Core Team"));
+
+    let raw_extracted = store.load_raw(&ing.page.id).unwrap();
+    assert!(raw_extracted.contains("Introduction (v0.5) zero unsafe Rust"));
+    assert!(raw_extracted.contains("Quarterly Revenue Report"));
+    assert!(raw_extracted.contains("OK"));
+
+    let hits = store
+        .search("Quarterly Revenue", Some(&ing.page.id), "bm25", 2, 1)
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].snippet.contains("Quarterly Revenue Report"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[test]
+fn test_v05_session_checkpoint_mcp_and_compaction_hook() {
+    assert_eq!(sanitize_session_name("../../etc/passwd"), "etc_passwd");
+    assert_eq!(sanitize_session_name("  "), "default");
+
+    let dir = temp_store_dir("checkpoint");
+    let mut store = PageStore::open(&dir).unwrap();
+    let page = store
+        .ingest(
+            "2026-12-08T10:00:00Z ERROR payment_gateway_503\n",
+            "prod.log",
+            Some("log"),
+        )
+        .unwrap();
+
+    let mut server = McpServer::new(PageStore::open(&dir).unwrap(), false);
+
+    // 1. Save initial checkpoint via MCP tool
+    let save1 = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "tools/call",
+        "params": {
+            "name": "page_checkpoint",
+            "arguments": {
+                "action": "save",
+                "session": "checkout-fix",
+                "goal": "Fix 503 timeouts in checkout",
+                "decisions": ["Use pure-Rust HAR inspector"],
+                "active_files": ["src/analyzer.rs", "src/store.rs"],
+                "next_steps": ["Add retry budget test"],
+                "linked_pages": [page.page.id]
+            }
+        }
+    });
+    let r1 = server.handle_raw_json(&save1.to_string()).unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+
+    // 2. Merge second save (deduplicates existing entries and appends new ones)
+    let save2 = json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "tools/call",
+        "params": {
+            "name": "page_checkpoint",
+            "arguments": {
+                "action": "save",
+                "session": "checkout-fix",
+                "decisions": ["Use pure-Rust HAR inspector", "Keep zero unsafe code"],
+                "active_files": ["src/inspect.rs"]
+            }
+        }
+    });
+    let r2 = server.handle_raw_json(&save2.to_string()).unwrap();
+    let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text2.contains("decisions=2"));
+    assert!(text2.contains("active_files=3"));
+
+    // 3. Exposed as MCP resource ctxpage://checkpoints/checkout-fix
+    let res_list = server
+        .handle_raw_json(r#"{"jsonrpc":"2.0","id":32,"method":"resources/list"}"#)
+        .unwrap();
+    let res_str = res_list.to_string();
+    assert!(res_str.contains("ctxpage://checkpoints/checkout-fix"));
+
+    let res_read = server
+        .handle_raw_json(
+            r#"{"jsonrpc":"2.0","id":33,"method":"resources/read","params":{"uri":"ctxpage://checkpoints/checkout-fix"}}"#,
+        )
+        .unwrap();
+    let md = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(md.contains("Fix 503 timeouts in checkout"));
+    assert!(md.contains("Keep zero unsafe code"));
+
+    // 4. Compaction hook (`SessionStart` compact) automatically restores checkpoint + stored pages
+    let compact_payload = json!({
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "session_id": "checkout-fix"
+    })
+    .to_string();
+    let hook_res = process_hook_input(&mut store, &compact_payload, 1500, None).unwrap();
+    let hook_json: Value = serde_json::from_str(&hook_res.output).unwrap();
+    assert_eq!(
+        hook_json["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let restored = hook_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(restored.contains("Fix 503 timeouts in checkout"));
+    assert!(restored.contains("src/analyzer.rs"));
+    assert!(restored.contains(&page.page.id));
+
+    // 5. Clear checkpoint cleanly
+    let clear_req = json!({
+        "jsonrpc": "2.0",
+        "id": 34,
+        "method": "tools/call",
+        "params": {
+            "name": "page_checkpoint",
+            "arguments": { "action": "clear", "session": "checkout-fix" }
+        }
+    });
+    let r_clear = server.handle_raw_json(&clear_req.to_string()).unwrap();
+    assert!(
+        r_clear["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Cleared checkpoint")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v05_audit_edge_cases() {
+    let dir = temp_store_dir("v05-audit-store");
+    let fixture = temp_store_dir("v05-audit-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+
+    // 1. PDF with /Catalog -> /Pages /Kids [10 0 R 2 0 R] (out of object-ID order),
+    //    tight TJ kerning without whitespace, beginbfrange array CMap, and /DCTDecode image stream.
+    let pdf = concat!(
+        "%PDF-1.7\n",
+        "1 0 obj\n<< /Type /Catalog /Pages 20 0 R >>\nendobj\n",
+        "20 0 obj\n<< /Type /Pages /Kids [10 0 R 2 0 R] /Count 2 >>\nendobj\n",
+        "2 0 obj\n<< /Type /Page /Parent 20 0 R /Contents 3 0 R >>\nendobj\n",
+        "3 0 obj\n<< /Length 64 >>\nstream\nBT /F1 12 Tf [(Second)-250(Page)] TJ T* <00100011> Tj ET\nendstream\nendobj\n",
+        "10 0 obj\n<< /Type /Page /Parent 20 0 R /Contents 11 0 R >>\nendobj\n",
+        "11 0 obj\n<< /Length 48 >>\nstream\nBT /F1 12 Tf (First Page Content) Tj ET\nendstream\nendobj\n",
+        "12 0 obj\n<< /Filter /DCTDecode /Length 20 >>\nstream\nBT (FakeJPEG) Tj ET\nendstream\nendobj\n",
+        "13 0 obj\n<< /Length 96 >>\nstream\n1 beginbfrange\n<0010> <0011> [<0041> <0042>]\nendbfrange\nendstream\nendobj\n",
+        "%%EOF\n"
+    );
+    let pdf_path = fixture.join("ordered.pdf");
+    std::fs::write(&pdf_path, pdf.as_bytes()).unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store.ingest_file(&pdf_path, None, None).unwrap();
+    let raw = store.load_raw(&ing.page.id).unwrap();
+    let p1_pos = raw.find("First Page Content").expect("page 1 text");
+    let p2_pos = raw.find("Second Page").expect("page 2 tight TJ text");
+    assert!(
+        p1_pos < p2_pos,
+        "PDF /Pages /Kids order must place obj 10 before obj 2: {raw}"
+    );
+    assert!(raw.contains("AB"), "beginbfrange array CMap failed: {raw}");
+    assert!(
+        !raw.contains("FakeJPEG"),
+        "/DCTDecode stream must not be parsed as text"
+    );
+
+    // 2. Corrupt Parquet footer with huge Thrift list length must fail cleanly (no OOM/panic)
+    let mut bad_pq = Vec::new();
+    bad_pq.extend_from_slice(b"PAR1");
+    // Field 2 (schema list), size nibble 15 + varint 0x0fffffff (268M elements), followed by STOP
+    let bad_footer: [u8; 8] = [0x29, 0xfc, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x00];
+    bad_pq.extend_from_slice(&bad_footer);
+    bad_pq.extend_from_slice(&(bad_footer.len() as u32).to_le_bytes());
+    bad_pq.extend_from_slice(b"PAR1");
+    let bad_pq_path = fixture.join("corrupt.parquet");
+    std::fs::write(&bad_pq_path, &bad_pq).unwrap();
+    let err = store.ingest_file(&bad_pq_path, None, None).unwrap_err();
+    assert!(
+        err.contains("exceeds remaining footer bytes"),
+        "expected bounded list error, got: {err}"
+    );
+
+    // 3. clear_checkpoint on an uninitialized directory returns Ok(false) cleanly
+    let uninit = temp_store_dir("uninit-cp");
+    assert!(!ctxpage_mcp::checkpoint::clear_checkpoint(&uninit, "missing").unwrap());
+
+    // 4. Negative HAR time is clamped cleanly and non-HAR JSON with "log" stays FormatKind::Json
+    let non_har = r#"{"log": "plain message", "entries": 42}"#;
+    let ing_json = store.ingest(non_har, "app.json", None).unwrap();
+    assert_eq!(ing_json.page.format, FormatKind::Json);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture);
 }

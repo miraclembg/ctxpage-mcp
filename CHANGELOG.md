@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 - 2026-12-09
+
+- Added **HAR (HTTP Archive) & network trace analyzer** (`FormatKind::Har`, auto-detected from `.har` or JSON `log.entries` without double-parsing large payloads): summarizes status buckets (`2xx`/`3xx`/`4xx`/`5xx`/errors), top hosts, failed requests with `entries[i]` indices, slowest requests, and deduplicated normalized-`:id` JSON API payload schemas; supports `page_read` `json_path` lookups (`log.entries[0].response.content.text`).
+- Added **pure-Rust read-only binary inspectors** (`src/inspect.rs`, `#![forbid(unsafe_code)]`, zero new crate dependencies), automatically invoked by `page_ingest` / `ctxpage-mcp ingest`:
+  - **SQLite 3** (`.sqlite`, `.sqlite3`, `.db`): extracts header metadata, `sqlite_schema` DDL (tables, views, indexes, triggers), row counts, and sample rows (with `rowid` display, overflow page chains, and `WITHOUT ROWID` index B-tree support).
+  - **Apache Parquet** (`.parquet`): seeks directly to the Thrift Compact Protocol footer (`O(footer)` with list/map length bounds), extracting nested schema trees, row counts, row groups, per-column codecs, compressed/uncompressed sizes, null counts, and key-value metadata.
+  - **PDF** (`.pdf`): extracts PDF version, `/Info` metadata (`/Title`, `/Author`, `/Subject`, `/Creator`, `/Producer`), `/Type /ObjStm` object streams, bounded `/FlateDecode` streams, `/Pages` `/Kids` page ordering, `/ToUnicode` CMaps (`beginbfchar` and scalar/array `beginbfrange`), and per-page text (`Tj`, `TJ`, `'`, `"`).
+- Added **disk-backed session checkpoints / compaction memory** (`src/checkpoint.rs`, MCP tool `page_checkpoint`, MCP resources `ctxpage://checkpoints/<session>`, CLI `ctxpage-mcp checkpoint save|load|list|clear`) storing goal, decisions, active files, open questions, next steps, notes, and linked page IDs atomically under `manifest.lock`.
+- Extended `ctxpage-mcp hook` to handle Claude Code `SessionStart` / `PreCompact` payloads by injecting the saved session checkpoint and up to 10 recent stored page IDs into `hookSpecificOutput.additionalContext`, and updated `ctxpage-mcp setup --with-hooks` to register/remove both `PostToolUse` (`Bash`) and `SessionStart` (`compact`).
+
 ## 0.4.0 - 2026-12-08
 
 - Fixed pipe buffer deadlock in `page_exec` when child commands emit >64 KiB to stdout/stderr by draining both streams concurrently in memory-capped reader threads.

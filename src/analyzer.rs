@@ -69,10 +69,28 @@ pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) ->
 
     let raw_lower = label.to_ascii_lowercase();
     let lower_label = raw_lower.strip_suffix(".gz").unwrap_or(&raw_lower);
+    if lower_label.ends_with(".har") {
+        return FormatKind::Har;
+    }
+    if lower_label.ends_with(".sqlite")
+        || lower_label.ends_with(".sqlite3")
+        || lower_label.ends_with(".db")
+    {
+        return FormatKind::Sqlite;
+    }
+    if lower_label.ends_with(".parquet") {
+        return FormatKind::Parquet;
+    }
+    if lower_label.ends_with(".pdf") {
+        return FormatKind::Pdf;
+    }
     if lower_label.ends_with(".jsonl") || lower_label.ends_with(".ndjson") {
         return FormatKind::Jsonl;
     }
     if lower_label.ends_with(".json") {
+        if looks_like_har_json(content) {
+            return FormatKind::Har;
+        }
         return FormatKind::Json;
     }
     if lower_label.ends_with(".diff") || lower_label.ends_with(".patch") {
@@ -101,10 +119,13 @@ pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) ->
     }
 
     let trimmed = content.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && serde_json::from_str::<Value>(trimmed).is_ok()
-    {
-        return FormatKind::Json;
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if looks_like_har_json(trimmed) {
+            return FormatKind::Har;
+        }
+        if serde_json::from_str::<Value>(trimmed).is_ok() {
+            return FormatKind::Json;
+        }
     }
 
     let trimmed_lower: String = trimmed
@@ -238,6 +259,10 @@ pub fn summarize_content(content: &str, format: FormatKind, label: &str) -> Stri
         FormatKind::Log => summarize_log(content),
         FormatKind::Json => summarize_json(content),
         FormatKind::Jsonl => summarize_jsonl(content),
+        FormatKind::Har => summarize_har(content),
+        FormatKind::Sqlite => summarize_sqlite(content),
+        FormatKind::Parquet => summarize_parquet(content),
+        FormatKind::Pdf => summarize_pdf(content),
         FormatKind::Diff => summarize_diff(content),
         FormatKind::Code => summarize_code(content),
         FormatKind::Markdown => summarize_markdown(content),
@@ -247,6 +272,388 @@ pub fn summarize_content(content: &str, format: FormatKind, label: &str) -> Stri
     };
 
     format!("{header}\n{body}")
+}
+
+fn looks_like_har_json(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    // Check header window quickly without parsing multi-megabyte files twice.
+    let head_end = trimmed.len().min(512);
+    let mut safe_head = head_end;
+    while safe_head > 0 && !trimmed.is_char_boundary(safe_head) {
+        safe_head -= 1;
+    }
+    if !trimmed[..safe_head].contains("\"log\"") {
+        return false;
+    }
+    let scan_end = trimmed.len().min(65_536);
+    let mut safe_scan = scan_end;
+    while safe_scan > 0 && !trimmed.is_char_boundary(safe_scan) {
+        safe_scan -= 1;
+    }
+    let scan_slice = &trimmed[..safe_scan];
+    if !scan_slice.contains("\"entries\"") {
+        return false;
+    }
+    if trimmed.len() <= 2 * 1024 * 1024 {
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.get("log")
+                    .and_then(|l| l.get("entries"))
+                    .and_then(Value::as_array)
+                    .map(|_| true)
+            })
+            .unwrap_or(false)
+    } else {
+        // For very large files (>2 MiB), avoid parsing the whole JSON twice;
+        // summarize_har falls back to summarize_json if log.entries is absent.
+        scan_slice.contains("\"request\"") || scan_slice.contains("\"version\"")
+    }
+}
+
+fn parse_url_host_and_path(url: &str) -> (String, String) {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let (host_port, path_and_query) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, "/"),
+    };
+    let path_only = path_and_query.split(['?', '#']).next().unwrap_or("/");
+    let normalized_path = path_only
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                ""
+            } else if seg.chars().all(|c| c.is_ascii_digit())
+                || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+            {
+                ":id"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (
+        host_port.to_string(),
+        if normalized_path.is_empty() {
+            "/".to_string()
+        } else {
+            normalized_path
+        },
+    )
+}
+
+fn clip_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        let mut c: String = s.chars().take(max_chars).collect();
+        c.push_str("...");
+        c
+    } else {
+        s.to_string()
+    }
+}
+
+fn summarize_har(content: &str) -> String {
+    let Ok(root) = serde_json::from_str::<Value>(content) else {
+        return summarize_json(content);
+    };
+    let Some(entries) = root
+        .get("log")
+        .and_then(|l| l.get("entries"))
+        .and_then(Value::as_array)
+    else {
+        return summarize_json(content);
+    };
+
+    let mut s2xx = 0usize;
+    let mut s3xx = 0usize;
+    let mut s4xx = 0usize;
+    let mut s5xx = 0usize;
+    let mut s_err = 0usize;
+    let mut total_bytes: u64 = 0;
+    let mut hosts: BTreeMap<String, usize> = BTreeMap::new();
+
+    // (entry_idx, status, time_ms, method, url, detail)
+    let mut failures: Vec<(usize, i64, f64, String, String, String)> = Vec::new();
+    // (entry_idx, time_ms, status, method, url, resp_bytes)
+    let mut timings: Vec<(usize, f64, i64, String, String, u64)> = Vec::new();
+    // endpoint -> (count, last_status, schema)
+    let mut json_schemas: BTreeMap<String, (usize, i64, String)> = BTreeMap::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let req = entry.get("request").unwrap_or(&Value::Null);
+        let resp = entry.get("response").unwrap_or(&Value::Null);
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .to_string();
+        let url = req
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let status = resp.get("status").and_then(Value::as_i64).unwrap_or(0);
+        let raw_time = entry.get("time").and_then(Value::as_f64).unwrap_or(0.0);
+        let time_ms = if raw_time.is_finite() && raw_time > 0.0 {
+            raw_time
+        } else {
+            0.0
+        };
+        let content_obj = resp.get("content").unwrap_or(&Value::Null);
+        let resp_size = content_obj
+            .get("size")
+            .and_then(Value::as_i64)
+            .or_else(|| resp.get("bodySize").and_then(Value::as_i64))
+            .unwrap_or(0)
+            .max(0) as u64;
+        total_bytes = total_bytes.saturating_add(resp_size);
+
+        let (host, norm_path) = parse_url_host_and_path(&url);
+        if !host.is_empty() {
+            *hosts.entry(host.clone()).or_insert(0) += 1;
+        }
+
+        let explicit_err = resp
+            .get("_error")
+            .or_else(|| entry.get("_error"))
+            .and_then(Value::as_str);
+
+        if explicit_err.is_some() || status <= 0 {
+            s_err += 1;
+        } else if (200..300).contains(&status) {
+            s2xx += 1;
+        } else if (300..400).contains(&status) {
+            s3xx += 1;
+        } else if (400..500).contains(&status) {
+            s4xx += 1;
+        } else if status >= 500 {
+            s5xx += 1;
+        }
+
+        let encoding = content_obj
+            .get("encoding")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mime = content_obj
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let body_text = if encoding.eq_ignore_ascii_case("base64") {
+            None
+        } else {
+            content_obj.get("text").and_then(Value::as_str)
+        };
+
+        let parsed_json_body = body_text.and_then(|t| {
+            let tr = t.trim_start();
+            if (mime.to_ascii_lowercase().contains("json")
+                || tr.starts_with('{')
+                || tr.starts_with('['))
+                && !tr.is_empty()
+            {
+                serde_json::from_str::<Value>(tr).ok()
+            } else {
+                None
+            }
+        });
+
+        if explicit_err.is_some() || status <= 0 || status >= 400 {
+            let detail = if let Some(err_str) = explicit_err {
+                clip_str(err_str, 100)
+            } else if let Some(ref jv) = parsed_json_body {
+                clip_str(&describe_json_schema(jv, 1), 100)
+            } else if let Some(txt) = body_text {
+                clip_str(&txt.split_whitespace().collect::<Vec<_>>().join(" "), 100)
+            } else {
+                resp.get("statusText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            failures.push((idx, status, time_ms, method.clone(), url.clone(), detail));
+        }
+
+        if time_ms > 0.0 {
+            timings.push((idx, time_ms, status, method.clone(), url.clone(), resp_size));
+        }
+
+        if let Some(jv) = parsed_json_body {
+            let ep = format!("{method} {host}{norm_path}");
+            let entry_slot = json_schemas
+                .entry(ep)
+                .or_insert_with(|| (0, status, clip_str(&describe_json_schema(&jv, 0), 120)));
+            entry_slot.0 += 1;
+            entry_slot.1 = status;
+        }
+    }
+
+    timings.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut host_list: Vec<(String, usize)> = hosts.into_iter().collect();
+    host_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out = format!(
+        "HAR summary: requests={}, hosts={}, transfer={} B, status={{2xx:{s2xx}, 3xx:{s3xx}, 4xx:{s4xx}, 5xx:{s5xx}, err:{s_err}}}",
+        entries.len(),
+        host_list.len(),
+        total_bytes
+    );
+
+    if !host_list.is_empty() {
+        let top_hosts: Vec<String> = host_list
+            .into_iter()
+            .take(6)
+            .map(|(h, c)| format!("{h}({c})"))
+            .collect();
+        out.push_str(&format!("\nTop hosts: {}", top_hosts.join(", ")));
+    }
+
+    if !failures.is_empty() {
+        out.push_str(&format!("\nFailed requests ({} total):", failures.len()));
+        for (idx, status, ms, method, url, detail) in failures.into_iter().take(12) {
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" | {detail}")
+            };
+            out.push_str(&format!(
+                "\n  entries[{idx}] {status} {ms:.1}ms {method} {}{suffix}",
+                clip_str(&url, 90)
+            ));
+        }
+    }
+
+    if !timings.is_empty() {
+        out.push_str("\nSlowest requests:");
+        for (idx, ms, status, method, url, bytes) in timings.into_iter().take(8) {
+            out.push_str(&format!(
+                "\n  entries[{idx}] {ms:.1}ms {status} {bytes}B {method} {}",
+                clip_str(&url, 90)
+            ));
+        }
+    }
+
+    if !json_schemas.is_empty() {
+        out.push_str(&format!(
+            "\nJSON API payload schemas ({} unique endpoints):",
+            json_schemas.len()
+        ));
+        for (ep, (count, status, schema)) in json_schemas.into_iter().take(10) {
+            out.push_str(&format!("\n  {ep} (x{count}, status={status}): {schema}"));
+        }
+    }
+
+    out.push_str(
+        "\nTip: use page_read with json_path (e.g. \"log.entries[0].response.content.text\" or \"log.entries.*.request.url\") or page_search.",
+    );
+    out
+}
+
+fn summarize_sqlite(content: &str) -> String {
+    let mut header_lines = Vec::new();
+    let mut objects = Vec::new();
+    let mut seen_object = false;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## table ")
+            || trimmed.starts_with("## view ")
+            || trimmed.starts_with("## index ")
+            || trimmed.starts_with("## trigger ")
+        {
+            seen_object = true;
+            objects.push(format!(
+                "L{}: {}",
+                idx + 1,
+                trimmed.trim_start_matches("## ")
+            ));
+        } else if !seen_object && !trimmed.is_empty() && header_lines.len() < 4 {
+            header_lines.push(trimmed.to_string());
+        }
+    }
+    let mut out = if header_lines.is_empty() {
+        "SQLite database inspection:".to_string()
+    } else {
+        header_lines.join("\n")
+    };
+    if !objects.is_empty() {
+        let total = objects.len();
+        out.push_str(&format!("\nSchema objects ({total} total):"));
+        for obj in objects.into_iter().take(25) {
+            out.push_str(&format!("\n  {obj}"));
+        }
+        if total > 25 {
+            out.push_str(&format!("\n  ... (+{} more objects)", total - 25));
+        }
+    }
+    out.push_str("\nTip: use page_search or page_read to inspect full CREATE DDL and sample rows.");
+    out
+}
+
+fn summarize_parquet(content: &str) -> String {
+    let mut lines_out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines_out.push(clip_str(trimmed, 130));
+        if lines_out.len() >= 22 {
+            break;
+        }
+    }
+    let mut out = lines_out.join("\n");
+    out.push_str("\nTip: use page_search or page_read for full row-group codecs, byte sizes, and key-value metadata.");
+    out
+}
+
+fn summarize_pdf(content: &str) -> String {
+    let mut meta_lines = Vec::new();
+    let mut page_markers = Vec::new();
+    let mut preview_lines = Vec::new();
+    let mut in_body = false;
+
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("--- Page ") {
+            in_body = true;
+            if page_markers.len() < 15 {
+                page_markers.push(format!("L{}: {trimmed}", idx + 1));
+            }
+            continue;
+        }
+        if !in_body {
+            if !trimmed.is_empty() && meta_lines.len() < 8 {
+                meta_lines.push(clip_str(trimmed, 120));
+            }
+        } else if !trimmed.is_empty() && preview_lines.len() < 8 {
+            preview_lines.push(format!("L{}: {}", idx + 1, clip_str(trimmed, 120)));
+        }
+    }
+
+    let mut out = if meta_lines.is_empty() {
+        "PDF document:".to_string()
+    } else {
+        meta_lines.join("\n")
+    };
+    if !page_markers.is_empty() {
+        out.push_str(&format!("\nPages indexed: {}", page_markers.join(", ")));
+    }
+    if !preview_lines.is_empty() {
+        out.push_str("\nText preview:");
+        for p in preview_lines {
+            out.push_str(&format!("\n  {p}"));
+        }
+    }
+    out.push_str("\nTip: use page_search (BM25/regex) or page_read with line ranges to read specific PDF pages.");
+    out
 }
 
 fn normalize_log_pattern(line: &str) -> String {

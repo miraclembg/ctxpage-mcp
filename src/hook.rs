@@ -1,4 +1,5 @@
 use crate::analyzer::estimate_tokens;
+use crate::checkpoint::{list_checkpoints, load_checkpoint, render_checkpoint_markdown};
 use crate::store::PageStore;
 use serde_json::{Value, json};
 
@@ -10,9 +11,11 @@ pub struct HookOutcome {
     pub output: String,
 }
 
-/// Process either a coding-agent `PostToolUse` JSON hook payload or a raw stdout/stderr pipe.
-/// Small outputs (<= `inline_max_tokens`) pass through unchanged; large outputs are stored
-/// losslessly in `PageStore` and replaced with a compact structural summary + `page_id`.
+/// Process a coding-agent hook JSON payload (`PostToolUse`, `SessionStart`, `PreCompact`)
+/// or a raw stdout/stderr pipe.
+/// - For `SessionStart` / `PreCompact`: restores saved session checkpoint memory and active page IDs.
+/// - For `PostToolUse` / raw pipe: small outputs (<= `inline_max_tokens`) pass through unchanged;
+///   large outputs are stored losslessly in `PageStore` and replaced with a compact summary + `page_id`.
 pub fn process_hook_input(
     store: &mut PageStore,
     raw_input: &str,
@@ -23,9 +26,15 @@ pub fn process_hook_input(
     if trimmed.starts_with('{')
         && let Ok(payload) = serde_json::from_str::<Value>(trimmed)
         && let Some(obj) = payload.as_object()
-        && (obj.contains_key("tool_response") || obj.contains_key("tool_output"))
     {
-        return process_json_hook(store, &payload, inline_max_tokens, label_override);
+        if let Some(ev) = obj.get("hook_event_name").and_then(Value::as_str)
+            && matches!(ev, "SessionStart" | "PreCompact")
+        {
+            return process_compaction_hook(store, &payload, ev);
+        }
+        if obj.contains_key("tool_response") || obj.contains_key("tool_output") {
+            return process_json_hook(store, &payload, inline_max_tokens, label_override);
+        }
     }
 
     let raw_tokens = estimate_tokens(raw_input);
@@ -189,4 +198,73 @@ fn derive_hook_label(payload: &Value) -> String {
     } else {
         full
     }
+}
+
+fn process_compaction_hook(
+    store: &mut PageStore,
+    payload: &Value,
+    event_name: &str,
+) -> Result<HookOutcome, String> {
+    let _ = store.refresh();
+    let session_hint = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+
+    let checkpoint = match load_checkpoint(store.root(), session_hint)? {
+        Some(cp) => Some(cp),
+        None => match load_checkpoint(store.root(), "default")? {
+            Some(cp) => Some(cp),
+            None => list_checkpoints(store.root())?.into_iter().next(),
+        },
+    };
+
+    let mut pages = store.list_pages();
+    pages.sort_by_key(|a| std::cmp::Reverse(a.created_unix_ms));
+
+    if checkpoint.is_none() && pages.is_empty() {
+        return Ok(HookOutcome {
+            paged: false,
+            page_id: None,
+            raw_tokens: 0,
+            output: "{}".to_string(),
+        });
+    }
+
+    let mut ctx = String::new();
+    if let Some(cp) = checkpoint {
+        ctx.push_str(&render_checkpoint_markdown(&cp));
+    }
+    if !pages.is_empty() {
+        if !ctx.is_empty() {
+            ctx.push('\n');
+        }
+        ctx.push_str("## Stored Pages in ctxpage-mcp\n");
+        for p in pages.into_iter().take(10) {
+            ctx.push_str(&format!(
+                "- `{}` ({}, {} lines, ~{} tok): {}\n",
+                p.id,
+                p.format.as_str(),
+                p.line_count,
+                p.raw_tokens,
+                p.label
+            ));
+        }
+    }
+
+    let hook_json = json!({
+        "hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": ctx
+        }
+    });
+    let encoded = serde_json::to_string(&hook_json)
+        .map_err(|e| format!("Failed to encode compaction hook JSON: {e}"))?;
+
+    Ok(HookOutcome {
+        paged: false,
+        page_id: None,
+        raw_tokens: estimate_tokens(&ctx),
+        output: encoded,
+    })
 }

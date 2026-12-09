@@ -2,6 +2,10 @@
 
 use clap::{Parser, Subcommand};
 use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
+use ctxpage_mcp::checkpoint::{
+    CheckpointUpdate, clear_checkpoint, list_checkpoints, load_checkpoint,
+    render_checkpoint_markdown, save_checkpoint,
+};
 use ctxpage_mcp::hook::process_hook_input;
 use ctxpage_mcp::http::{HttpMcpConfig, serve_http};
 use ctxpage_mcp::mcp::McpServer;
@@ -74,9 +78,9 @@ enum Commands {
     },
     /// Check binary, page store health, and which coding agents are configured
     Doctor,
-    /// Ingest a file (including `.gz`) or stdin ('-') into the lossless page store
+    /// Ingest a file (plain text, `.gz`, `.har`, `.sqlite`, `.parquet`, `.pdf`) or stdin ('-') into the page store
     Ingest {
-        /// File path to ingest (plain text or `.gz`), or '-' for stdin
+        /// File path to ingest (plain text, `.gz`, `.har`, `.sqlite`, `.parquet`, `.pdf`), or '-' for stdin
         #[arg(default_value = "-")]
         input: String,
         #[arg(short, long)]
@@ -84,7 +88,7 @@ enum Commands {
         #[arg(short, long)]
         format: Option<String>,
     },
-    /// Auto-page oversized Claude Code PostToolUse hook JSON or piped command output on stdin
+    /// Handle Claude Code PostToolUse / SessionStart(compact) hook JSON or raw piped command output on stdin
     Hook {
         /// Outputs at or below this estimated token budget pass through unchanged
         #[arg(long, default_value_t = 1500)]
@@ -92,6 +96,11 @@ enum Commands {
         /// Optional label override for paged output
         #[arg(short, long)]
         label: Option<String>,
+    },
+    /// Save, load, list, or clear session checkpoints (compaction memory on disk)
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointCommand,
     },
     /// Search stored pages via BM25 or regex
     Search {
@@ -152,6 +161,46 @@ enum Commands {
         /// Optional search query to run against benchmarked files (auto-selected per file if omitted)
         #[arg(long)]
         query: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CheckpointCommand {
+    /// Save or merge decisions, active files, and next steps into a session checkpoint
+    Save {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long = "decision")]
+        decisions: Vec<String>,
+        #[arg(long = "file")]
+        active_files: Vec<String>,
+        #[arg(long = "question")]
+        open_questions: Vec<String>,
+        #[arg(long = "next")]
+        next_steps: Vec<String>,
+        #[arg(long = "note")]
+        notes: Vec<String>,
+        #[arg(long = "page-id")]
+        linked_pages: Vec<String>,
+        /// Overwrite existing checkpoint instead of merging
+        #[arg(long, default_value_t = false)]
+        replace: bool,
+    },
+    /// Load a saved session checkpoint as compact Markdown (or JSON with --json)
+    Load {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List all saved session checkpoints
+    List,
+    /// Remove a saved session checkpoint
+    Clear {
+        #[arg(long, default_value = "default")]
+        session: String,
     },
 }
 
@@ -384,6 +433,82 @@ fn run() -> Result<(), String> {
                 println!();
             }
             Ok(())
+        }
+        Commands::Checkpoint { action } => {
+            std::fs::create_dir_all(&data_dir).map_err(|e| {
+                format!(
+                    "Failed to create store directory {}: {e}",
+                    data_dir.display()
+                )
+            })?;
+            match action {
+                CheckpointCommand::Save {
+                    session,
+                    goal,
+                    decisions,
+                    active_files,
+                    open_questions,
+                    next_steps,
+                    notes,
+                    linked_pages,
+                    replace,
+                } => {
+                    let cp = save_checkpoint(
+                        &data_dir,
+                        &CheckpointUpdate {
+                            session,
+                            goal,
+                            decisions,
+                            active_files,
+                            open_questions,
+                            next_steps,
+                            notes,
+                            linked_pages,
+                            replace,
+                        },
+                    )?;
+                    print!("{}", render_checkpoint_markdown(&cp));
+                    Ok(())
+                }
+                CheckpointCommand::Load { session, json } => {
+                    match load_checkpoint(&data_dir, &session)? {
+                        Some(cp) => {
+                            if json {
+                                let s = serde_json::to_string_pretty(&cp)
+                                    .map_err(|e| format!("Failed to format checkpoint: {e}"))?;
+                                println!("{s}");
+                            } else {
+                                print!("{}", render_checkpoint_markdown(&cp));
+                            }
+                        }
+                        None => println!("No checkpoint saved for session '{session}'."),
+                    }
+                    Ok(())
+                }
+                CheckpointCommand::List => {
+                    let items = list_checkpoints(&data_dir)?;
+                    if items.is_empty() {
+                        println!("No checkpoints stored in {}.", data_dir.display());
+                        return Ok(());
+                    }
+                    for cp in items {
+                        println!(
+                            "{:20}  decisions={:<3}  files={:<3}  next={:<3}  {}",
+                            cp.session,
+                            cp.decisions.len(),
+                            cp.active_files.len(),
+                            cp.next_steps.len(),
+                            cp.goal.as_deref().unwrap_or("(no goal)")
+                        );
+                    }
+                    Ok(())
+                }
+                CheckpointCommand::Clear { session } => {
+                    let removed = clear_checkpoint(&data_dir, &session)?;
+                    println!("cleared={removed} session={session}");
+                    Ok(())
+                }
+            }
         }
         Commands::Search {
             query,

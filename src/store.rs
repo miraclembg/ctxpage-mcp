@@ -406,6 +406,12 @@ impl PageStore {
         let derived_label = label
             .map(ToString::to_string)
             .unwrap_or_else(|| path.display().to_string());
+        if let Some(inspected) =
+            crate::inspect::try_inspect_binary_file(path, self.limits.max_ingest_bytes)?
+        {
+            let effective_hint = format_hint.or(Some(inspected.format.as_str()));
+            return self.ingest(&inspected.text, &derived_label, effective_hint);
+        }
         let content = read_text_file_bounded(path, self.limits.max_ingest_bytes)?;
         self.ingest(&content, &derived_label, format_hint)
     }
@@ -1148,7 +1154,7 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let base_name = path

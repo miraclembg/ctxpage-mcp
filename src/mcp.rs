@@ -1,4 +1,8 @@
 use crate::analyzer::estimate_tokens;
+use crate::checkpoint::{
+    CheckpointUpdate, clear_checkpoint, list_checkpoints, load_checkpoint,
+    render_checkpoint_markdown, save_checkpoint,
+};
 use crate::store::{PageStore, ReadOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -150,7 +154,7 @@ impl McpServer {
                 "name": "ctxpage-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "ctxpage-mcp keeps massive logs, JSON payloads, diffs, and source files out of your context window. Use page_ingest or page_exec to store large outputs losslessly on disk, page_search (BM25/regex) to find exact lines, and page_read (line range or json_path) to inspect only what you need."
+            "instructions": "ctxpage-mcp keeps massive logs, JSON/JSONL, HAR traces, SQLite/Parquet/PDF files, diffs, and source files out of your context window. Use page_ingest or page_exec to store large outputs on disk, page_search (BM25/regex) to find exact lines, page_read (line range, tail_lines, or json_path) to inspect slices, and page_checkpoint to persist decisions and active files across context compaction."
         })
     }
 
@@ -158,14 +162,14 @@ impl McpServer {
         let mut tools = vec![
             json!({
                 "name": "page_ingest",
-                "description": "Store large text or a local file (100K-1M+ tokens) in the lossless compressed page store, index it for instant BM25/regex search, and return a compact (<1 KB) format-aware structural summary + page_id.",
+                "description": "Store large text or a local file (plain text, .gz, .har, .sqlite/.db, .parquet, .pdf) in the compressed page store, index it for BM25/regex search, and return a compact (<1 KB) format-aware structural summary + page_id.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "content": { "type": "string", "description": "Raw text content to ingest (mutually exclusive with file_path)." },
-                        "file_path": { "type": "string", "description": "Local file path to ingest directly from disk without putting it in context first." },
+                        "file_path": { "type": "string", "description": "Local file path to ingest directly from disk (supports plain text, .gz, .har, .sqlite/.db, .parquet, .pdf)." },
                         "label": { "type": "string", "description": "Human-readable label (defaults to file_path or 'stdin')." },
-                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format hint; auto-detected if omitted." }
+                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "har", "sqlite", "parquet", "pdf", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format hint; auto-detected if omitted." }
                     }
                 }
             }),
@@ -228,6 +232,25 @@ impl McpServer {
                     }
                 }
             }),
+            json!({
+                "name": "page_checkpoint",
+                "description": "Save, load, list, or clear disk-backed session checkpoints (goal, key decisions, active files, next steps, linked page IDs) so context survives compaction.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["load", "save", "list", "clear"], "default": "load" },
+                        "session": { "type": "string", "default": "default", "description": "Session/workspace name (default: 'default')." },
+                        "goal": { "type": "string", "description": "Current objective (for action='save')." },
+                        "decisions": { "type": "array", "items": { "type": "string" }, "description": "Key technical decisions made so far." },
+                        "active_files": { "type": "array", "items": { "type": "string" }, "description": "Relevant file paths currently being worked on." },
+                        "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Unresolved questions or blockers." },
+                        "next_steps": { "type": "array", "items": { "type": "string" }, "description": "Immediate next actions." },
+                        "notes": { "type": "array", "items": { "type": "string" }, "description": "Additional compact context notes." },
+                        "linked_pages": { "type": "array", "items": { "type": "string" }, "description": "Stored ctxpage page_ids relevant to this session." },
+                        "replace": { "type": "boolean", "default": false, "description": "Replace existing checkpoint instead of merging." }
+                    }
+                }
+            }),
         ];
 
         if self.allow_exec {
@@ -268,6 +291,7 @@ impl McpServer {
             "page_list" => self.tool_list(),
             "page_stats" => self.tool_stats(),
             "page_delete" => self.tool_delete(&args),
+            "page_checkpoint" => self.tool_checkpoint(&args),
             "page_exec" => {
                 if !self.allow_exec {
                     Err(
@@ -583,9 +607,97 @@ impl McpServer {
         ))
     }
 
+    fn tool_checkpoint(&mut self, args: &Value) -> Result<String, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("load")
+            .trim()
+            .to_ascii_lowercase();
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+
+        match action.as_str() {
+            "save" => {
+                let get_str_vec = |key: &str| -> Vec<String> {
+                    args.get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let update = CheckpointUpdate {
+                    session: session.to_string(),
+                    goal: args
+                        .get("goal")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    decisions: get_str_vec("decisions"),
+                    active_files: get_str_vec("active_files"),
+                    open_questions: get_str_vec("open_questions"),
+                    next_steps: get_str_vec("next_steps"),
+                    notes: get_str_vec("notes"),
+                    linked_pages: get_str_vec("linked_pages"),
+                    replace: args
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let cp = save_checkpoint(self.store.root(), &update)?;
+                Ok(format!(
+                    "Checkpoint saved: session={} (decisions={}, active_files={}, next_steps={})\n\n{}",
+                    cp.session,
+                    cp.decisions.len(),
+                    cp.active_files.len(),
+                    cp.next_steps.len(),
+                    render_checkpoint_markdown(&cp)
+                ))
+            }
+            "load" => match load_checkpoint(self.store.root(), session)? {
+                Some(cp) => Ok(render_checkpoint_markdown(&cp)),
+                None => Ok(format!("No checkpoint saved for session '{session}'.")),
+            },
+            "list" => {
+                let items = list_checkpoints(self.store.root())?;
+                if items.is_empty() {
+                    return Ok("No session checkpoints stored yet.".to_string());
+                }
+                let mut out = format!("Session checkpoints ({}):\n", items.len());
+                for cp in items {
+                    let goal = cp.goal.as_deref().unwrap_or("(no goal)");
+                    out.push_str(&format!(
+                        "- {} | decisions={} | files={} | next={} | goal={goal}\n",
+                        cp.session,
+                        cp.decisions.len(),
+                        cp.active_files.len(),
+                        cp.next_steps.len()
+                    ));
+                }
+                Ok(out)
+            }
+            "clear" => {
+                let removed = clear_checkpoint(self.store.root(), session)?;
+                if removed {
+                    Ok(format!("Cleared checkpoint for session '{session}'."))
+                } else {
+                    Ok(format!("No checkpoint found for session '{session}'."))
+                }
+            }
+            other => Err(format!(
+                "Invalid checkpoint action '{other}'. Valid values: load, save, list, clear"
+            )),
+        }
+    }
+
     fn handle_resources_list(&mut self) -> Value {
         let _ = self.store.refresh();
-        let resources: Vec<Value> = self
+        let mut resources: Vec<Value> = self
             .store
             .list_pages()
             .into_iter()
@@ -598,6 +710,20 @@ impl McpServer {
                 })
             })
             .collect();
+        if let Ok(checkpoints) = list_checkpoints(self.store.root()) {
+            for cp in checkpoints {
+                resources.push(json!({
+                    "uri": format!("ctxpage://checkpoints/{}", cp.session),
+                    "name": format!("checkpoint:{}", cp.session),
+                    "description": cp.goal.unwrap_or_else(|| format!(
+                        "{} decisions, {} active files",
+                        cp.decisions.len(),
+                        cp.active_files.len()
+                    )),
+                    "mimeType": "text/markdown"
+                }));
+            }
+        }
         json!({ "resources": resources })
     }
 
@@ -607,6 +733,18 @@ impl McpServer {
             .get("uri")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "Missing 'uri'".to_string()))?;
+        if let Some(session) = uri.strip_prefix("ctxpage://checkpoints/") {
+            let cp = load_checkpoint(self.store.root(), session)
+                .map_err(|e| (-32603, e))?
+                .ok_or_else(|| (-32002, format!("Checkpoint not found: {session}")))?;
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": render_checkpoint_markdown(&cp)
+                }]
+            }));
+        }
         let page_id = uri
             .strip_prefix("ctxpage://pages/")
             .ok_or_else(|| (-32602, format!("Unsupported resource URI: {uri}")))?;

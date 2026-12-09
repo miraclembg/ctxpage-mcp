@@ -259,17 +259,20 @@ fn setup_claude_hook(path: &Path, opts: &SetupOptions) -> Result<bool, String> {
     };
 
     if opts.remove {
-        let Some(post_arr) = obj
-            .get_mut("hooks")
-            .and_then(Value::as_object_mut)
-            .and_then(|h| h.get_mut("PostToolUse"))
-            .and_then(Value::as_array_mut)
-        else {
+        let Some(hooks_obj) = obj.get_mut("hooks").and_then(Value::as_object_mut) else {
             return Ok(false);
         };
-        let before = post_arr.len();
-        post_arr.retain(|entry| !is_ctxpage_hook(entry));
-        if post_arr.len() == before {
+        let mut changed = false;
+        for event_key in ["PostToolUse", "SessionStart"] {
+            if let Some(arr) = hooks_obj.get_mut(event_key).and_then(Value::as_array_mut) {
+                let before = arr.len();
+                arr.retain(|entry| !is_ctxpage_hook(entry));
+                if arr.len() != before {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
             return Ok(false);
         }
     } else {
@@ -278,31 +281,34 @@ fn setup_claude_hook(path: &Path, opts: &SetupOptions) -> Result<bool, String> {
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
             .ok_or_else(|| format!("'hooks' in {} is not a JSON object", path.display()))?;
-        let post_arr = hooks_obj
-            .entry("PostToolUse".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .ok_or_else(|| {
-                format!(
-                    "'hooks.PostToolUse' in {} is not a JSON array",
-                    path.display()
-                )
-            })?;
 
         let cmd = if opts.binary_path.contains(' ') {
             format!("\"{}\" hook", opts.binary_path)
         } else {
             format!("{} hook", opts.binary_path)
         };
-        let new_entry = json!({
-            "matcher": "Bash",
-            "hooks": [{
-                "type": "command",
-                "command": cmd
-            }]
-        });
-        post_arr.retain(|entry| !is_ctxpage_hook(entry));
-        post_arr.push(new_entry);
+
+        for (event_key, matcher) in [("PostToolUse", "Bash"), ("SessionStart", "compact")] {
+            let arr = hooks_obj
+                .entry(event_key.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    format!(
+                        "'hooks.{event_key}' in {} is not a JSON array",
+                        path.display()
+                    )
+                })?;
+            let new_entry = json!({
+                "matcher": matcher,
+                "hooks": [{
+                    "type": "command",
+                    "command": cmd
+                }]
+            });
+            arr.retain(|entry| !is_ctxpage_hook(entry));
+            arr.push(new_entry);
+        }
     }
 
     if opts.dry_run {
