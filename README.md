@@ -27,18 +27,18 @@ curl -fsSL https://raw.githubusercontent.com/miraclembg/ctxpage-mcp/main/scripts
 
 Pin a specific release or target directory with `VERSION=v0.3.0` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases), and a Homebrew formula is included at [Formula/ctxpage-mcp.rb](Formula/ctxpage-mcp.rb).
 
-Or build from source (Rust 1.85+):
+From [crates.io](https://crates.io/crates/ctxpage-mcp) (Rust 1.85+):
+
+```bash
+cargo install ctxpage-mcp
+```
+
+Or build from source:
 
 ```bash
 git clone https://github.com/miraclembg/ctxpage-mcp.git
 cd ctxpage-mcp
 ./scripts/install.sh
-```
-
-Or with Cargo:
-
-```bash
-cargo build --release
 ```
 
 ## Setup with coding agents
