@@ -92,6 +92,7 @@ pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) ->
     for ext in [
         ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".c", ".h", ".cpp",
         ".cc", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".sql", ".toml", ".yaml", ".yml",
+        ".lock",
     ] {
         if lower_label.ends_with(ext) {
             return FormatKind::Code;
@@ -280,7 +281,7 @@ fn normalize_log_pattern(line: &str) -> String {
     for (re, repl) in pats {
         out = re.replace_all(&out, *repl).into_owned();
     }
-    if out.len() > 140 {
+    if out.chars().count() > 140 {
         let truncated: String = out.chars().take(140).collect();
         format!("{truncated}...")
     } else {
@@ -328,8 +329,12 @@ fn summarize_log(content: &str) -> String {
         .into_iter()
         .map(|(p, (c, first, last, err))| (p, c, first, last, err))
         .collect();
-    // Errors first, then highest frequency
-    ranked.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.1.cmp(&a.1)));
+    // Errors first, then highest frequency, then deterministic first occurrence
+    ranked.sort_by(|a, b| {
+        b.4.cmp(&a.4)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut out = format!(
         "Log summary: errors={errors}, warnings={warns}, info={infos}, unique_patterns={}\nTop deduplicated patterns:",
@@ -496,11 +501,33 @@ fn summarize_code(content: &str) -> String {
     out
 }
 
+fn is_atx_heading(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && line
+            .as_bytes()
+            .get(hashes)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
 fn summarize_markdown(content: &str) -> String {
     let mut headings = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = b'`';
     for (idx, line) in content.lines().enumerate() {
-        if line.starts_with('#') {
-            headings.push(format!("L{}: {}", idx + 1, line.trim()));
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.as_bytes()[0];
+            if !in_fence {
+                in_fence = true;
+                fence_char = marker;
+            } else if marker == fence_char {
+                in_fence = false;
+            }
+            continue;
+        }
+        if !in_fence && is_atx_heading(trimmed) {
+            headings.push(format!("L{}: {}", idx + 1, trimmed.trim_end()));
         }
     }
     if headings.is_empty() {
@@ -594,7 +621,19 @@ pub fn html_to_markdown(html: &str) -> String {
 
     let mut out_lines = Vec::new();
     let mut prev_blank = false;
+    let mut in_pre = false;
     for raw_line in s.lines() {
+        if raw_line.trim() == "```" {
+            in_pre = !in_pre;
+            out_lines.push("```".to_string());
+            prev_blank = false;
+            continue;
+        }
+        if in_pre {
+            out_lines.push(raw_line.trim_end().to_string());
+            prev_blank = false;
+            continue;
+        }
         let collapsed: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() {
             if !prev_blank && !out_lines.is_empty() {
@@ -613,13 +652,14 @@ pub fn html_to_markdown(html: &str) -> String {
 }
 
 fn decode_html_entities(s: &str) -> String {
+    // Decode `&amp;` last so double-encoded entities like `&amp;lt;` do not become `<`.
     s.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn summarize_html(content: &str) -> String {
@@ -713,7 +753,11 @@ fn summarize_text(content: &str) -> String {
 pub fn query_json_path(content: &str, path: &str) -> Result<Value, String> {
     let root: Value = serde_json::from_str(content).map_err(|e| format!("Invalid JSON: {e}"))?;
     let tokens = parse_json_path(path)?;
+    let has_wildcard = tokens.iter().any(|t| matches!(t, PathStep::Wildcard));
     let matches = eval_json_path(&root, &tokens);
+    if has_wildcard {
+        return Ok(Value::Array(matches.into_iter().cloned().collect()));
+    }
     match matches.len() {
         0 => Ok(Value::Null),
         1 => Ok(matches[0].clone()),

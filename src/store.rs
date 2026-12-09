@@ -195,6 +195,7 @@ fn try_recover_stale_lock(lock_path: &Path, stale_after: Duration) {
 pub struct PageStore {
     root: PathBuf,
     manifest: StoreManifest,
+    manifest_stamp: Option<(u64, Option<SystemTime>)>,
     page_indices: HashMap<String, PageIndex>,
     legacy_index: Option<Bm25Index>,
 }
@@ -206,10 +207,12 @@ impl PageStore {
             .map_err(|e| format!("Failed to create store directory {}: {e}", root.display()))?;
 
         let manifest = read_manifest(&root)?;
+        let manifest_stamp = manifest_file_stamp(&root);
 
         Ok(Self {
             root,
             manifest,
+            manifest_stamp,
             page_indices: HashMap::new(),
             legacy_index: None,
         })
@@ -217,6 +220,19 @@ impl PageStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Reload `manifest.json` if it was modified on disk by another CLI or MCP process.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let current_stamp = manifest_file_stamp(&self.root);
+        if current_stamp == self.manifest_stamp {
+            return Ok(());
+        }
+        self.manifest = read_manifest(&self.root)?;
+        self.manifest_stamp = current_stamp;
+        self.page_indices
+            .retain(|id, _| self.manifest.pages.contains_key(id));
+        Ok(())
     }
 
     pub fn ingest(
@@ -373,6 +389,7 @@ impl PageStore {
         limit: usize,
         context_lines: usize,
     ) -> Result<Vec<SearchHit>, String> {
+        self.refresh()?;
         let limit = limit.clamp(1, 50);
         let hits = match mode.to_ascii_lowercase().as_str() {
             "regex" => self.search_regex(query, page_id, limit, context_lines)?,
@@ -467,6 +484,9 @@ impl PageStore {
             let lines: Vec<&str> = raw.lines().collect();
             let c_start = chunk.start_line.saturating_sub(1).min(lines.len());
             let c_end = chunk.end_line.min(lines.len());
+            if c_start >= c_end {
+                continue;
+            }
 
             // Focus snippet around the highest-matching line inside this chunk to minimize tokens
             let mut best_line_idx = c_start;
@@ -483,7 +503,7 @@ impl PageStore {
                 }
             }
 
-            let radius = context_lines.clamp(1, 15);
+            let radius = context_lines.clamp(0, 15);
             let s_idx = best_line_idx.saturating_sub(radius).max(c_start);
             let e_idx = (best_line_idx + radius + 1).min(c_end);
 
@@ -561,6 +581,7 @@ impl PageStore {
         as_markdown: bool,
         max_tokens: usize,
     ) -> Result<ReadSlice, String> {
+        self.refresh()?;
         let meta = self
             .manifest
             .pages
@@ -860,10 +881,12 @@ impl PageStore {
         self.persist_manifest_locked()
     }
 
-    fn persist_manifest_locked(&self) -> Result<(), String> {
+    fn persist_manifest_locked(&mut self) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(&self.manifest)
             .map_err(|e| format!("Failed to serialize manifest: {e}"))?;
-        atomic_write(&self.root.join("manifest.json"), &json)
+        atomic_write(&self.root.join("manifest.json"), &json)?;
+        self.manifest_stamp = manifest_file_stamp(&self.root);
+        Ok(())
     }
 }
 
@@ -899,12 +922,25 @@ pub fn parse_duration_spec(spec: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
+fn manifest_file_stamp(root: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(root.join("manifest.json")).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 fn read_manifest(root: &Path) -> Result<StoreManifest, String> {
     let manifest_path = root.join("manifest.json");
     if manifest_path.exists() {
         let data = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("Failed to read manifest: {e}"))?;
-        Ok(serde_json::from_str(&data).unwrap_or_default())
+        if data.trim().is_empty() {
+            return Ok(StoreManifest::default());
+        }
+        serde_json::from_str(&data).map_err(|e| {
+            format!(
+                "Corrupt manifest {}: {e} (refusing to overwrite existing store metadata)",
+                manifest_path.display()
+            )
+        })
     } else {
         Ok(StoreManifest::default())
     }

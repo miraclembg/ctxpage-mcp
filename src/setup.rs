@@ -365,6 +365,9 @@ fn backup_if_needed(path: &Path, no_backup: bool) -> Result<(), String> {
         .unwrap_or_default();
     bak_name.push(".ctxpage.bak");
     let bak_path = path.with_file_name(bak_name);
+    if bak_path.exists() {
+        return Ok(());
+    }
     fs::copy(path, &bak_path)
         .map_err(|e| format!("Failed to write backup {}: {e}", bak_path.display()))?;
     Ok(())

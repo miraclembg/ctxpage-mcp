@@ -413,11 +413,13 @@ impl McpServer {
         ))
     }
 
-    pub fn telemetry_json(&self) -> Value {
+    pub fn telemetry_json(&mut self) -> Value {
+        let _ = self.store.refresh();
         serde_json::to_value(self.store.telemetry()).unwrap_or_else(|_| json!({}))
     }
 
-    fn tool_list(&self) -> Result<String, String> {
+    fn tool_list(&mut self) -> Result<String, String> {
+        self.store.refresh()?;
         let pages = self.store.list_pages();
         if pages.is_empty() {
             return Ok("No pages stored yet.".to_string());
@@ -438,7 +440,8 @@ impl McpServer {
         Ok(out)
     }
 
-    fn tool_stats(&self) -> Result<String, String> {
+    fn tool_stats(&mut self) -> Result<String, String> {
+        self.store.refresh()?;
         let t = self.store.telemetry();
         serde_json::to_string_pretty(&t).map_err(|e| format!("Serialize error: {e}"))
     }
@@ -503,27 +506,46 @@ impl McpServer {
             .spawn()
             .map_err(|e| format!("Failed to spawn command: {e}"))?;
 
+        // Drain stdout and stderr concurrently so large outputs (>64 KiB pipe buffer) never deadlock.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            }
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            }
+            buf
+        });
+
         let deadline = Duration::from_secs(timeout_secs);
-        loop {
-            if let Some(_status) = child.try_wait().map_err(|e| format!("Wait error: {e}"))? {
-                break;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("Wait error: {e}"))? {
+                break status;
             }
             if started.elapsed() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("Command timed out after {timeout_secs}s"));
             }
             std::thread::sleep(Duration::from_millis(20));
-        }
+        };
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Failed to collect output: {e}"))?;
-        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout_bytes = stdout_reader.join().unwrap_or_default();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+        let exit_code = status.code().unwrap_or(-1);
         let elapsed_ms = started.elapsed().as_millis();
 
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if !stderr.is_empty() {
             if !combined.is_empty() && !combined.ends_with('\n') {
                 combined.push('\n');
@@ -551,7 +573,8 @@ impl McpServer {
         ))
     }
 
-    fn handle_resources_list(&self) -> Value {
+    fn handle_resources_list(&mut self) -> Value {
+        let _ = self.store.refresh();
         let resources: Vec<Value> = self
             .store
             .list_pages()
@@ -568,7 +591,8 @@ impl McpServer {
         json!({ "resources": resources })
     }
 
-    fn handle_resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn handle_resources_read(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let _ = self.store.refresh();
         let uri = params
             .get("uri")
             .and_then(Value::as_str)
