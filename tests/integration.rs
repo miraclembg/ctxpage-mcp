@@ -141,29 +141,59 @@ fn test_setup_and_doctor_across_all_agents() {
     };
 
     let reports = run_setup(&opts).unwrap();
-    assert_eq!(reports.len(), 7);
-    assert!(fake_home.join(".claude.json").exists());
+    assert_eq!(reports.len(), 20);
+    for &agent in AgentKind::all() {
+        assert!(
+            agent.config_path(&fake_home).exists(),
+            "missing config for {}",
+            agent.display_name()
+        );
+        if let Some(sp) = agent.skill_path(&fake_home) {
+            assert!(sp.exists(), "missing skill for {}", agent.display_name());
+        }
+    }
     assert!(fake_home.join(".claude/settings.json").exists());
-    assert!(fake_home.join(".cursor/mcp.json").exists());
-    assert!(fake_home.join(".codeium/windsurf/mcp_config.json").exists());
-    assert!(fake_home.join(".vscode/mcp.json").exists());
-    assert!(fake_home.join(".gemini/settings.json").exists());
-    assert!(fake_home.join(".codex/config.toml").exists());
-    assert!(fake_home.join(".config/opencode/opencode.json").exists());
+    assert!(fake_home.join(".hermes/config.yaml").exists());
     assert!(
         fake_home
-            .join(".claude/skills/ctxpage-mcp/SKILL.md")
+            .join(".hermes/skills/ctxpage-mcp/SKILL.md")
             .exists()
     );
+    assert!(fake_home.join(".gemini/config/mcp_config.json").exists());
+    assert!(
+        fake_home
+            .join(".gemini/config/skills/ctxpage-mcp/SKILL.md")
+            .exists()
+    );
+    assert!(fake_home.join(".openclaw/openclaw.json").exists());
+    assert!(fake_home.join(".config/zed/settings.json").exists());
+    assert!(fake_home.join(".kiro/settings/mcp.json").exists());
+    assert!(fake_home.join(".aws/amazonq/mcp.json").exists());
+    assert!(fake_home.join(".config/amp/settings.json").exists());
+    assert!(fake_home.join(".factory/mcp.json").exists());
+    assert!(fake_home.join(".qwen/settings.json").exists());
+
     let claude_settings = std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
     assert!(claude_settings.contains("PostToolUse"));
     assert!(claude_settings.contains("SessionStart"));
     assert!(claude_settings.contains("ctxpage-mcp hook"));
 
     let checks = run_doctor(&fake_home, &data_dir, "/usr/local/bin/ctxpage-mcp");
-    assert!(checks.iter().all(|c| c.ok));
+    assert!(
+        checks.iter().all(|c| c.ok),
+        "doctor checks failed: {checks:?}"
+    );
+    for &agent in AgentKind::all() {
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == agent.display_name() && c.detail.contains("registered")),
+            "doctor did not report {} as registered",
+            agent.display_name()
+        );
+    }
 
-    // Remove cleanly
+    // Remove cleanly across all 20 agents
     let remove_opts = SetupOptions {
         remove: true,
         ..opts
@@ -171,6 +201,18 @@ fn test_setup_and_doctor_across_all_agents() {
     run_setup(&remove_opts).unwrap();
     let codex_cfg = std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap();
     assert!(!codex_cfg.contains("mcp_servers.ctxpage"));
+    let hermes_cfg = std::fs::read_to_string(fake_home.join(".hermes/config.yaml")).unwrap();
+    assert!(!hermes_cfg.contains("ctxpage:"));
+    assert!(
+        !fake_home
+            .join(".hermes/skills/ctxpage-mcp/SKILL.md")
+            .exists()
+    );
+    assert!(
+        !fake_home
+            .join(".gemini/config/skills/ctxpage-mcp/SKILL.md")
+            .exists()
+    );
     let claude_settings_after =
         std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
     assert!(!claude_settings_after.contains("ctxpage-mcp hook"));
@@ -2167,5 +2209,198 @@ fn test_v10_parquet_logical_type_pdf_ascii85_and_new_agents() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&fixture);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_setup_hermes_antigravity_yaml_merge_jsonc_and_detection() {
+    let home = temp_store_dir("setup-universal-home");
+    let data_dir = home.join(".ctxpage");
+    std::fs::create_dir_all(home.join(".hermes")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+    std::fs::create_dir_all(home.join(".openclaw")).unwrap();
+    std::fs::create_dir_all(home.join(".config").join("zed")).unwrap();
+    let goose_cfg_path = AgentKind::Goose.config_path(&home);
+    std::fs::create_dir_all(goose_cfg_path.parent().unwrap()).unwrap();
+
+    // 1. Pre-populate Hermes YAML with existing mcp_servers + other top-level sections
+    let hermes_path = home.join(".hermes/config.yaml");
+    std::fs::write(
+        &hermes_path,
+        "model: anthropic/claude-sonnet-4\nmcp_servers:\n  filesystem:\n    command: \"npx\"\n    args: [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/tmp\"]\n\nterminal:\n  backend: local\n",
+    )
+    .unwrap();
+
+    // 2. Pre-populate Goose YAML with inline empty map `extensions: {}`
+    std::fs::write(
+        &goose_cfg_path,
+        "GOOSE_PROVIDER: anthropic\nextensions: {}\n",
+    )
+    .unwrap();
+
+    // 3. Pre-populate OpenClaw & Zed with JSONC comments, trailing commas, and UTF-8 strings
+    std::fs::write(
+        home.join(".openclaw/openclaw.json"),
+        "// OpenClaw JSON5 config\n{\n  \"note\": \"Catatan: ✅\",\n  \"mcp\": {\n    \"servers\": {\n      \"existing\": { \"command\": \"foo\", \"args\": [], },\n    },\n  },\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".config/zed/settings.json"),
+        "/* Zed settings */\n{\n  \"theme\": \"One Dark\",\n  \"context_servers\": {\n    \"linear\": { \"command\": \"linear-mcp\", \"args\": [], },\n  },\n}\n",
+    )
+    .unwrap();
+
+    // 4. Auto-detect should detect Hermes, Antigravity (NOT Gemini CLI), OpenClaw, Zed, Goose
+    let auto_reports = run_setup(&SetupOptions {
+        home: home.clone(),
+        binary_path: "/usr/local/bin/ctxpage-mcp".to_string(),
+        agents: vec![],
+        allow_exec: true,
+        with_hooks: false,
+        dry_run: false,
+        remove: false,
+        no_backup: false,
+    })
+    .unwrap();
+    let auto_agents: Vec<AgentKind> = auto_reports.iter().map(|r| r.agent).collect();
+    assert!(auto_agents.contains(&AgentKind::Hermes), "{auto_agents:?}");
+    assert!(
+        auto_agents.contains(&AgentKind::Antigravity),
+        "{auto_agents:?}"
+    );
+    assert!(
+        !auto_agents.contains(&AgentKind::Gemini),
+        "Gemini CLI must not false-trigger when only ~/.gemini/config exists: {auto_agents:?}"
+    );
+    assert!(
+        auto_agents.contains(&AgentKind::OpenClaw),
+        "{auto_agents:?}"
+    );
+    assert!(auto_agents.contains(&AgentKind::Zed), "{auto_agents:?}");
+    assert!(auto_agents.contains(&AgentKind::Goose), "{auto_agents:?}");
+
+    // 5. Verify Hermes YAML preserved filesystem + terminal, single mcp_servers: header, and skill
+    let hermes_after = std::fs::read_to_string(&hermes_path).unwrap();
+    assert_eq!(
+        hermes_after.matches("mcp_servers:").count(),
+        1,
+        "{hermes_after}"
+    );
+    assert!(hermes_after.contains("filesystem:"), "{hermes_after}");
+    assert!(hermes_after.contains("ctxpage:"), "{hermes_after}");
+    assert!(
+        hermes_after.contains("args: [\"--allow-exec\"]"),
+        "{hermes_after}"
+    );
+    assert!(
+        hermes_after.contains("terminal:\n  backend: local"),
+        "{hermes_after}"
+    );
+    assert!(home.join(".hermes/skills/ctxpage-mcp/SKILL.md").exists());
+
+    // Idempotent re-run must not duplicate ctxpage
+    run_setup(&SetupOptions {
+        home: home.clone(),
+        binary_path: "/usr/local/bin/ctxpage-mcp".to_string(),
+        agents: vec![AgentKind::Hermes],
+        allow_exec: false,
+        with_hooks: false,
+        dry_run: false,
+        remove: false,
+        no_backup: false,
+    })
+    .unwrap();
+    let hermes_rerun = std::fs::read_to_string(&hermes_path).unwrap();
+    assert_eq!(
+        hermes_rerun.matches("ctxpage:").count(),
+        1,
+        "{hermes_rerun}"
+    );
+    assert!(hermes_rerun.contains("args: []"), "{hermes_rerun}");
+
+    // 6. Verify Goose YAML expanded `extensions: {}` and preserved GOOSE_PROVIDER
+    let goose_after = std::fs::read_to_string(&goose_cfg_path).unwrap();
+    assert!(
+        goose_after.contains("GOOSE_PROVIDER: anthropic"),
+        "{goose_after}"
+    );
+    assert!(
+        goose_after.contains("cmd: \"/usr/local/bin/ctxpage-mcp\""),
+        "{goose_after}"
+    );
+    assert!(goose_after.contains("type: \"stdio\""), "{goose_after}");
+
+    // 7. Verify Antigravity JSON (no `type` field) + skill
+    let agy_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agy_cfg["mcpServers"]["ctxpage"]["command"],
+        "/usr/local/bin/ctxpage-mcp"
+    );
+    assert!(agy_cfg["mcpServers"]["ctxpage"].get("type").is_none());
+    assert!(
+        home.join(".gemini/config/skills/ctxpage-mcp/SKILL.md")
+            .exists()
+    );
+
+    // 8. Verify OpenClaw & Zed preserved existing entries and UTF-8 strings
+    let openclaw_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".openclaw/openclaw.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(openclaw_cfg["note"], "Catatan: ✅");
+    assert_eq!(openclaw_cfg["mcp"]["servers"]["existing"]["command"], "foo");
+    assert_eq!(
+        openclaw_cfg["mcp"]["servers"]["ctxpage"]["command"],
+        "/usr/local/bin/ctxpage-mcp"
+    );
+
+    let zed_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".config/zed/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        zed_cfg["context_servers"]["linear"]["command"],
+        "linear-mcp"
+    );
+    assert_eq!(
+        zed_cfg["context_servers"]["ctxpage"]["command"],
+        "/usr/local/bin/ctxpage-mcp"
+    );
+    assert!(zed_cfg["context_servers"]["ctxpage"]["env"].is_object());
+
+    // 9. Remove Hermes & Goose preserves existing Hermes filesystem server and restores Goose {}
+    run_setup(&SetupOptions {
+        home: home.clone(),
+        binary_path: "/usr/local/bin/ctxpage-mcp".to_string(),
+        agents: vec![AgentKind::Hermes, AgentKind::Goose],
+        allow_exec: false,
+        with_hooks: false,
+        dry_run: false,
+        remove: true,
+        no_backup: false,
+    })
+    .unwrap();
+    let hermes_removed = std::fs::read_to_string(&hermes_path).unwrap();
+    assert!(hermes_removed.contains("filesystem:"), "{hermes_removed}");
+    assert!(!hermes_removed.contains("ctxpage:"), "{hermes_removed}");
+    let goose_removed = std::fs::read_to_string(&goose_cfg_path).unwrap();
+    assert!(goose_removed.contains("extensions: {}"), "{goose_removed}");
+    assert!(!goose_removed.contains("ctxpage:"), "{goose_removed}");
+
+    // 10. Aliases & generic snippet output
+    assert_eq!(AgentKind::parse("agy").unwrap(), AgentKind::Antigravity);
+    assert_eq!(AgentKind::parse("hermes-agent").unwrap(), AgentKind::Hermes);
+    assert_eq!(AgentKind::parse("droid").unwrap(), AgentKind::Factory);
+    assert_eq!(AgentKind::parse("roo-code").unwrap(), AgentKind::Roo);
+    assert_eq!(AgentKind::parse("qwen-code").unwrap(), AgentKind::Qwen);
+    let snippets = ctxpage_mcp::setup::render_generic_snippets("/usr/local/bin/ctxpage-mcp", false);
+    assert!(snippets.contains("\"mcpServers\""));
+    assert!(snippets.contains("mcp_servers:\n  ctxpage:\n    command:"));
+    assert!(snippets.contains("[mcp_servers.ctxpage]"));
+
+    let _ = run_doctor(&home, &data_dir, "/usr/local/bin/ctxpage-mcp");
     let _ = std::fs::remove_dir_all(&home);
 }

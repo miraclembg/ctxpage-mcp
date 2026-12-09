@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Expanded `ctxpage-mcp setup` and `doctor` from 7 to **20 AI agents and IDEs**: added Google Antigravity (`~/.gemini/config/mcp_config.json` + skill), Hermes Agent (`~/.hermes/config.yaml` YAML `mcp_servers` + skill), OpenClaw (`~/.openclaw/openclaw.json` `mcp.servers`), Claude Desktop, Zed (`context_servers`), Goose (`config.yaml` `extensions`), Kiro, Amazon Q Developer, Amp (`amp.mcpServers`), Factory Droid, Qwen Code, Cline, and Roo Code.
+- Added zero-dependency indentation-preserving YAML section merge (`mcp_servers:` / `extensions:`), JSONC comment/trailing-comma parsing, `ctxpage-mcp setup --list-agents`, `ctxpage-mcp setup --print-config`, and comma-separated `--agent` lists.
+
 ## 1.0.0 - 2026-12-09
 
 - **MCP specification conformance (`2025-03-26`):**

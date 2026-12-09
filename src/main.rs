@@ -9,7 +9,9 @@ use ctxpage_mcp::checkpoint::{
 use ctxpage_mcp::hook::process_hook_input;
 use ctxpage_mcp::http::{HttpMcpConfig, serve_http};
 use ctxpage_mcp::mcp::McpServer;
-use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
+use ctxpage_mcp::setup::{
+    AgentKind, SetupOptions, is_agent_registered, render_generic_snippets, run_doctor, run_setup,
+};
 use ctxpage_mcp::store::{
     DEFAULT_MAX_INGEST_BYTES, GcOptions, IngestOptions, PageStore, ReadOptions, SearchOptions,
     StoreLimits, parse_duration_spec,
@@ -64,11 +66,17 @@ enum Commands {
         #[arg(long)]
         auth_token: Option<String>,
     },
-    /// Register ctxpage-mcp with detected coding agents (Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex, OpenCode)
+    /// Register ctxpage-mcp with detected AI agents (20 supported: Claude, Antigravity, Hermes, OpenClaw, Cursor, Windsurf, VS Code, Gemini, Codex, OpenCode, Zed, Goose, Kiro, Amazon Q, Amp, Factory, Qwen, Cline, Roo)
     Setup {
-        /// Specific agents to configure (repeatable): claude, cursor, windsurf, vscode, gemini, codex, opencode
+        /// Specific agents to configure (repeatable or comma-separated; run `--list-agents` for all names)
         #[arg(long = "agent")]
         agents: Vec<String>,
+        /// List all 20 supported AI agents, their detection status, and config/skill paths
+        #[arg(long, default_value_t = false)]
+        list_agents: bool,
+        /// Print generic JSON/YAML/TOML/HTTP MCP snippets for any other MCP client
+        #[arg(long, default_value_t = false)]
+        print_config: bool,
         /// Also install PostToolUse (Bash) and SessionStart (compact) hooks for Claude Code (~/.claude/settings.json)
         #[arg(long, default_value_t = false)]
         with_hooks: bool,
@@ -374,18 +382,57 @@ fn run() -> Result<(), String> {
         }
         Commands::Setup {
             agents,
+            list_agents,
+            print_config,
             with_hooks,
             dry_run,
             remove,
             no_backup,
         } => {
-            let mut parsed = Vec::with_capacity(agents.len());
-            for a in &agents {
-                parsed.push(AgentKind::parse(a)?);
+            let home = home_dir();
+            let bin = current_binary_path();
+            if list_agents {
+                println!("{:15} {:15} {:12} CONFIG PATH", "AGENT", "NAME", "STATUS");
+                for &agent in AgentKind::all() {
+                    let cfg = agent.config_path(&home);
+                    let status = if is_agent_registered(agent, &cfg) {
+                        "registered"
+                    } else if agent.is_detected(&home) {
+                        "detected"
+                    } else {
+                        "not found"
+                    };
+                    println!(
+                        "{:15} {:15} {:12} {}",
+                        agent.cli_name(),
+                        agent.display_name(),
+                        status,
+                        cfg.display()
+                    );
+                }
+                return Ok(());
+            }
+            if print_config {
+                print!("{}", render_generic_snippets(&bin, cli.allow_exec));
+                return Ok(());
+            }
+
+            let mut parsed = Vec::new();
+            for raw in &agents {
+                for part in raw.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let kind = AgentKind::parse(part)?;
+                    if !parsed.contains(&kind) {
+                        parsed.push(kind);
+                    }
+                }
             }
             let opts = SetupOptions {
-                home: home_dir(),
-                binary_path: current_binary_path(),
+                home,
+                binary_path: bin,
                 agents: parsed,
                 allow_exec: cli.allow_exec,
                 with_hooks,
@@ -396,14 +443,14 @@ fn run() -> Result<(), String> {
             let reports = run_setup(&opts)?;
             if reports.is_empty() {
                 println!(
-                    "No coding agents auto-detected under {}. Pass --agent claude|cursor|windsurf|vscode|gemini|codex|opencode to create a config explicitly.",
+                    "No AI agents auto-detected under {}. Pass --agent <name> (run `ctxpage-mcp setup --list-agents` to see all 20 supported agents, or `--print-config` for generic snippets).",
                     opts.home.display()
                 );
                 return Ok(());
             }
             for r in reports {
                 println!(
-                    "{:12} {:16} {}",
+                    "{:15} {:16} {}",
                     r.agent.display_name(),
                     r.action,
                     r.config_path.display()
@@ -415,7 +462,7 @@ fn run() -> Result<(), String> {
                         (false, true) => "would add skill",
                         (false, false) => "skill",
                     };
-                    println!("{:12} {:16} {}", "", skill_label, sp.display());
+                    println!("{:15} {:16} {}", "", skill_label, sp.display());
                 }
                 if let Some(hp) = r.hook_path {
                     let hook_label = match (remove, dry_run) {
@@ -424,7 +471,7 @@ fn run() -> Result<(), String> {
                         (false, true) => "would add hook",
                         (false, false) => "hook",
                     };
-                    println!("{:12} {:16} {}", "", hook_label, hp.display());
+                    println!("{:15} {:16} {}", "", hook_label, hp.display());
                 }
             }
             if !dry_run && !remove {

@@ -21,7 +21,7 @@ Large command outputs, logs, HAR network dumps, database files, PDFs, and DOM sn
 - **Session checkpoints & hooks:** disk-backed compaction memory (`page_checkpoint` / `ctxpage-mcp checkpoint`) storing goal, decisions, active files, next steps, and linked page IDs; `ctxpage-mcp hook` handles Claude Code `PostToolUse` (auto-paging oversized output), `SessionStart` / `PreCompact` (re-injecting checkpoints + stored page IDs), and raw shell pipes.
 - **Maintenance & integrity:** SHA-256 verification and repair (`ctxpage-mcp fsck [--repair]`, `doctor --verify-store`), bounded-disk garbage collection (`ctxpage-mcp gc` or automatic `CTXPAGE_MAX_MB` / `CTXPAGE_TTL`), cooperative `manifest.lock` locking, and ingest size caps (`CTXPAGE_MAX_INGEST_MB`).
 
-Works with any MCP client (Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex CLI, OpenCode, or local `llama.cpp` / Ollama hosts).
+Works with any MCP client — `ctxpage-mcp setup` natively configures **20 AI agents and IDEs** (Claude Code, Claude Desktop, Google Antigravity, Hermes Agent, OpenClaw, Cursor, Windsurf, VS Code, Gemini CLI, Codex CLI, OpenCode, Zed, Goose, Kiro, Amazon Q Developer, Amp, Factory Droid, Qwen Code, Cline, Roo Code), plus generic JSON/YAML/TOML/HTTP snippets (`--print-config`) for any other MCP host.
 
 ## Install
 
@@ -49,28 +49,59 @@ cd ctxpage-mcp
 ./scripts/install.sh
 ```
 
-## Setup with coding agents
+## Setup with AI agents
 
 ```bash
+# List all 20 supported AI agents, detection status, and config paths
+ctxpage-mcp setup --list-agents
+
 # Preview changes without modifying files
 ctxpage-mcp setup --dry-run
 
-# Configure all detected agents (Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex, OpenCode)
+# Auto-detect and configure all installed AI agents
 ctxpage-mcp setup
 
-# Configure specific agents (+ optional --allow-exec or --with-hooks for Claude Code)
-# --with-hooks registers both PostToolUse (Bash) and SessionStart (compact) in ~/.claude/settings.json
+# Configure specific agents (repeatable or comma-separated)
+ctxpage-mcp setup --agent hermes,antigravity,openclaw
 ctxpage-mcp setup --agent claude --with-hooks
-ctxpage-mcp setup --agent cursor --agent vscode --agent windsurf
+ctxpage-mcp setup --agent cursor --agent vscode --agent windsurf --agent zed
 
-# Check binary, store integrity, and agent registration status
+# Print generic JSON / YAML / TOML / HTTP snippets for any other MCP client
+ctxpage-mcp setup --print-config
+
+# Check binary, store integrity, and registration across all 20 agents
 ctxpage-mcp doctor --verify-store
 
-# Remove entries (including Claude Code hooks if present)
+# Remove entries (including skills and Claude Code hooks if present)
 ctxpage-mcp setup --remove
 ```
 
-Existing config files are copied once to `*.ctxpage.bak` before modification (original backups are preserved across re-runs).
+Existing config files are copied once to `*.ctxpage.bak` before modification (original backups are preserved across re-runs). JSONC comments/trailing commas (Zed, OpenClaw, OpenCode, Amp) and existing YAML sections (`mcp_servers:` in Hermes, `extensions:` in Goose) are merged in place without overwriting other entries.
+
+### Supported AI agents (20 built-in)
+
+| Agent (`--agent`) | Config path | Format / key | Auto-installed `SKILL.md` |
+| --- | --- | --- | --- |
+| `claude` (`claude-code`) | `~/.claude.json` (+ `~/.claude/settings.json` with `--with-hooks`) | JSON `mcpServers` | `~/.claude/skills/ctxpage-mcp/SKILL.md` |
+| `claude-desktop` | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Linux `~/.config/Claude/...`, Windows `~/AppData/Roaming/Claude/...` | JSON `mcpServers` | — |
+| `antigravity` (`agy`) | `~/.gemini/config/mcp_config.json` | JSON `mcpServers` | `~/.gemini/config/skills/ctxpage-mcp/SKILL.md` |
+| `hermes` (`hermes-agent`) | `~/.hermes/config.yaml` | YAML `mcp_servers` | `~/.hermes/skills/ctxpage-mcp/SKILL.md` |
+| `openclaw` (`claw`) | `~/.openclaw/openclaw.json` | JSON `mcp.servers` | — |
+| `cursor` | `~/.cursor/mcp.json` | JSON `mcpServers` | — |
+| `windsurf` (`codeium`) | `~/.codeium/windsurf/mcp_config.json` | JSON `mcpServers` | — |
+| `vscode` (`copilot`) | `~/.vscode/mcp.json` | JSON `servers` (`stdio`) | — |
+| `gemini` (`gemini-cli`) | `~/.gemini/settings.json` | JSON `mcpServers` | — |
+| `codex` | `~/.codex/config.toml` | TOML `[mcp_servers.ctxpage]` | `~/.codex/skills/ctxpage-mcp/SKILL.md` |
+| `opencode` | `~/.config/opencode/opencode.json` | JSON `mcp` (`local`) | `~/.config/opencode/skills/ctxpage-mcp/SKILL.md` |
+| `zed` | `~/.config/zed/settings.json` | JSON `context_servers` | — |
+| `goose` (`block-goose`) | `~/.config/goose/config.yaml` (Windows: `~/AppData/Roaming/Block/goose/config/config.yaml`) | YAML `extensions` (`stdio`) | — |
+| `kiro` | `~/.kiro/settings/mcp.json` | JSON `mcpServers` | — |
+| `amazonq` (`amazon-q`) | `~/.aws/amazonq/mcp.json` | JSON `mcpServers` | — |
+| `amp` (`sourcegraph-amp`) | `~/.config/amp/settings.json` | JSON `amp.mcpServers` | — |
+| `factory` (`droid`) | `~/.factory/mcp.json` | JSON `mcpServers` | — |
+| `qwen` (`qwen-code`) | `~/.qwen/settings.json` | JSON `mcpServers` | — |
+| `cline` | VS Code globalStorage `saoudrizwan.claude-dev/settings/cline_mcp_settings.json` (or `~/.cline/data/settings/cline_mcp_settings.json`) | JSON `mcpServers` | — |
+| `roo` (`roo-code`) | VS Code globalStorage `rooveterinaryinc.roo-cline/settings/mcp_settings.json` | JSON `mcpServers` | — |
 
 ### Manual MCP config
 
