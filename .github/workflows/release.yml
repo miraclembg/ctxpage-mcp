@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -25,11 +31,11 @@ jobs:
             archive: tar.gz
             cross_linux_arm64: true
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             archive: tar.gz
             cross_linux_arm64: false
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             archive: tar.gz
             cross_linux_arm64: false
           - target: x86_64-pc-windows-msvc
@@ -39,6 +45,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -58,24 +66,29 @@ jobs:
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          file "target/${{ matrix.target }}/release/ctxpage-mcp"
           mkdir -p dist stage
           cp "target/${{ matrix.target }}/release/ctxpage-mcp" stage/
           cp README.md LICENSE stage/
-          tar -C stage -czf "dist/ctxpage-mcp-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+          tar -C stage -czf "dist/ctxpage-mcp-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" \
             ctxpage-mcp README.md LICENSE
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/ctxpage-mcp.exe" -Destination stage/
           Copy-Item README.md, LICENSE -Destination stage/
           Compress-Archive `
             -Path stage/ctxpage-mcp.exe, stage/README.md, stage/LICENSE `
-            -DestinationPath "dist/ctxpage-mcp-${{ github.ref_name }}-${{ matrix.target }}.zip"
+            -DestinationPath "dist/ctxpage-mcp-$($env:RELEASE_TAG)-${{ matrix.target }}.zip"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -90,6 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -108,12 +123,13 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "ctxpage-mcp ${GITHUB_REF_NAME}" \
+            --title "ctxpage-mcp ${RELEASE_TAG}" \
             --verify-tag \
             --generate-notes \
             dist/*
