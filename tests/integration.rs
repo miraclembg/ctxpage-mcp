@@ -1,15 +1,17 @@
 use ctxpage_mcp::analyzer::{detect_format, estimate_tokens, html_to_markdown, query_json_path};
-use ctxpage_mcp::bench::run_1m_benchmark;
+use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
 use ctxpage_mcp::http::handle_connection;
+use ctxpage_mcp::index::Bm25Index;
 use ctxpage_mcp::mcp::McpServer;
 use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
-use ctxpage_mcp::store::PageStore;
+use ctxpage_mcp::store::{GcOptions, PageStore, parse_duration_spec};
 use ctxpage_mcp::types::FormatKind;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 fn temp_store_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -324,4 +326,375 @@ fn test_1m_benchmark_all_needles_recalled() {
             row.reduction_pct
         );
     }
+}
+
+#[test]
+fn test_per_page_index_and_legacy_index_compat() {
+    let dir = temp_store_dir("per-page-idx");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    let p1 = store
+        .ingest(
+            "2026-12-08T10:00:00Z ERROR alpha_unique_marker shard=1\n"
+                .repeat(40)
+                .as_str(),
+            "alpha.log",
+            Some("log"),
+        )
+        .unwrap();
+    let p2 = store
+        .ingest(
+            "2026-12-08T10:01:00Z ERROR beta_unique_marker shard=2\n"
+                .repeat(40)
+                .as_str(),
+            "beta.log",
+            Some("log"),
+        )
+        .unwrap();
+
+    // Per-page compressed indices exist and monolithic index.json is not created.
+    let p1_idx = dir.join("pages").join(format!("{}.idx.zlib", p1.page.id));
+    let p2_idx = dir.join("pages").join(format!("{}.idx.zlib", p2.page.id));
+    assert!(p1_idx.exists());
+    assert!(p2_idx.exists());
+    assert!(!dir.join("index.json").exists());
+
+    // Delete p1 removes both .zlib and .idx.zlib without touching p2's .idx.zlib.
+    let p2_idx_bytes_before = std::fs::read(&p2_idx).unwrap();
+    assert!(store.delete_page(&p1.page.id).unwrap());
+    assert!(
+        !dir.join("pages")
+            .join(format!("{}.zlib", p1.page.id))
+            .exists()
+    );
+    assert!(!p1_idx.exists());
+    assert_eq!(std::fs::read(&p2_idx).unwrap(), p2_idx_bytes_before);
+
+    // Simulate a legacy v0.2.0 store where p2 only has monolithic index.json and no .idx.zlib.
+    let raw_p2 = store.load_raw(&p2.page.id).unwrap();
+    std::fs::remove_file(&p2_idx).unwrap();
+    let mut legacy = Bm25Index::new();
+    legacy.add_page(&p2.page.id, &raw_p2);
+    std::fs::write(dir.join("index.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    // Reopen fresh store and verify legacy index.json fallback works alongside new .idx.zlib pages.
+    let mut reopened = PageStore::open(&dir).unwrap();
+    let legacy_hits = reopened
+        .search("beta_unique_marker", None, "bm25", 3, 1)
+        .unwrap();
+    assert!(!legacy_hits.is_empty());
+    assert_eq!(legacy_hits[0].page_id, p2.page.id);
+
+    let p3 = reopened
+        .ingest(
+            "pub fn gamma_unique_symbol() -> usize { 42 }\n"
+                .repeat(20)
+                .as_str(),
+            "gamma.rs",
+            Some("code"),
+        )
+        .unwrap();
+    assert!(
+        dir.join("pages")
+            .join(format!("{}.idx.zlib", p3.page.id))
+            .exists()
+    );
+
+    let new_hits = reopened
+        .search("gamma_unique_symbol", None, "bm25", 3, 1)
+        .unwrap();
+    assert!(!new_hits.is_empty());
+    assert_eq!(new_hits[0].page_id, p3.page.id);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_concurrent_manifest_lock_and_stale_recovery() {
+    let dir = temp_store_dir("concurrent-lock");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Stale lock recovery: plant an expired manifest.lock from epoch 1000ms.
+    let lock_path = dir.join("manifest.lock");
+    std::fs::write(
+        &lock_path,
+        "pid=999999\ntimestamp_ms=1000\nowner=stale-owner\n",
+    )
+    .unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let recovered = store
+        .ingest(
+            "stale_lock_recovery_payload line 1\n",
+            "recovered.txt",
+            None,
+        )
+        .unwrap();
+    assert!(!recovered.deduplicated);
+    assert!(!lock_path.exists());
+
+    // 2. Concurrent multi-threaded writers sharing the same store directory.
+    let thread_count = 8usize;
+    let per_thread = 3usize;
+    let mut handles = Vec::with_capacity(thread_count);
+    for t in 0..thread_count {
+        let dir_clone = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut s = PageStore::open(&dir_clone).unwrap();
+            for j in 0..per_thread {
+                let body = format!(
+                    "worker_thread_{t} batch_item_{j} unique_token_{t}_{j}\n{}",
+                    "filler log line\n".repeat(10)
+                );
+                let label = format!("worker-{t}-{j}.log");
+                s.ingest(&body, &label, Some("log")).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let mut verify = PageStore::open(&dir).unwrap();
+    let pages = verify.list_pages();
+    assert_eq!(pages.len(), 1 + thread_count * per_thread);
+    assert!(!lock_path.exists());
+
+    for t in 0..thread_count {
+        let q = format!("unique_token_{t}_0");
+        let hits = verify.search(&q, None, "bm25", 2, 1).unwrap();
+        assert!(!hits.is_empty(), "Missing concurrent write for {q}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_real_world_bench_path_file_and_dir() {
+    let fixture_dir = temp_store_dir("bench-real-src");
+    let store_dir = temp_store_dir("bench-real-store");
+    std::fs::create_dir_all(fixture_dir.join("nested")).unwrap();
+    std::fs::create_dir_all(fixture_dir.join("target")).unwrap();
+
+    // Create realistic log, JSON, HTML, and source files plus a binary file and ignored target/ dir.
+    let mut log_data = String::new();
+    for i in 0..200 {
+        log_data.push_str(&format!(
+            "2026-12-08T12:00:{:02}Z INFO [api] request={i} status=200 latency={}ms\n",
+            i % 60,
+            5 + (i % 15)
+        ));
+    }
+    log_data.push_str("2026-12-08T12:05:00Z ERROR [db] pg_pool_exhausted_sentinel retry=3\n");
+    std::fs::write(fixture_dir.join("app.log"), &log_data).unwrap();
+
+    let json_data = format!(
+        "{{\"env\":\"prod\",\"records\":[{}]}}",
+        (0..120)
+            .map(|i| format!("{{\"id\":{i},\"state\":\"active\",\"tag\":\"batch_{i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    std::fs::write(fixture_dir.join("payload.json"), &json_data).unwrap();
+
+    let html_data = format!(
+        "<!DOCTYPE html><html><head><title>Docs</title><style>body{{margin:0;}}</style></head><body><h1>Reference</h1>{}<p>Config key <code>custom_retry_budget</code>.</p></body></html>",
+        "<p>Standard endpoint documentation paragraph.</p>\n".repeat(60)
+    );
+    std::fs::write(fixture_dir.join("nested/docs.html"), &html_data).unwrap();
+
+    let rs_data = format!(
+        "{}\npub fn reconcile_ledger_checkpoint(seq: u64) -> u64 {{ seq + 1 }}\n",
+        "fn helper_step(x: usize) -> usize { x.wrapping_add(1) }\n".repeat(80)
+    );
+    std::fs::write(fixture_dir.join("nested/lib.rs"), &rs_data).unwrap();
+
+    // Should be skipped: binary file and target/ directory.
+    std::fs::write(fixture_dir.join("blob.bin"), [0u8, 159, 146, 150, 0, 255]).unwrap();
+    std::fs::write(
+        fixture_dir.join("target/ignored.txt"),
+        "should not be read\n",
+    )
+    .unwrap();
+
+    // Directory benchmark
+    let dir_report = run_path_benchmark(&fixture_dir, &store_dir, None).unwrap();
+    assert_eq!(dir_report.rows.len(), 4);
+    assert_eq!(dir_report.skipped_files, 1);
+    assert!(dir_report.total_raw_tokens > 0);
+    assert!(dir_report.total_disk_bytes > 0);
+    assert!(dir_report.total_compression_ratio > 0.0);
+    for row in &dir_report.rows {
+        assert!(!row.path.contains("target/"));
+        assert!(row.raw_tokens > 0);
+        assert!(row.disk_bytes > 0);
+        assert!(row.hits >= 1, "Expected BM25 hit for {}", row.path);
+    }
+
+    // Single-file benchmark with explicit query
+    let single_store = temp_store_dir("bench-real-single");
+    let file_report = run_path_benchmark(
+        &fixture_dir.join("app.log"),
+        &single_store,
+        Some("pg_pool_exhausted_sentinel"),
+    )
+    .unwrap();
+    assert_eq!(file_report.rows.len(), 1);
+    assert_eq!(file_report.rows[0].format, FormatKind::Log);
+    assert!(file_report.rows[0].hits >= 1);
+    assert!(file_report.rows[0].reduction_pct > 50.0);
+
+    let _ = std::fs::remove_dir_all(&fixture_dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let _ = std::fs::remove_dir_all(&single_store);
+}
+
+#[test]
+fn test_gc_older_than_max_mb_and_dry_run() {
+    assert_eq!(
+        parse_duration_spec("7d").unwrap(),
+        Duration::from_secs(7 * 86_400)
+    );
+    assert_eq!(
+        parse_duration_spec("24h").unwrap(),
+        Duration::from_secs(24 * 3_600)
+    );
+    assert_eq!(
+        parse_duration_spec("30m").unwrap(),
+        Duration::from_secs(30 * 60)
+    );
+    assert_eq!(parse_duration_spec("45s").unwrap(), Duration::from_secs(45));
+    assert!(parse_duration_spec("bad").is_err());
+    assert!(parse_duration_spec("10x").is_err());
+
+    let dir = temp_store_dir("gc");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    // Ingest 3 distinct pages with varied, non-trivial payloads so each occupies noticeable disk space.
+    let make_payload = |tag: &str| {
+        let mut s = String::new();
+        for i in 0..400 {
+            s.push_str(&format!(
+                "2026-12-08T10:00:{:02}Z INFO [{tag}] item={i} hash={:016x} payload_segment_{tag}_{i}\n",
+                i % 60,
+                (i as u64).wrapping_mul(2654435761) ^ 0x9e3779b97f4a7c15
+            ));
+        }
+        s
+    };
+
+    let p_old = store
+        .ingest(&make_payload("oldest"), "oldest.log", Some("log"))
+        .unwrap();
+    let p_mid = store
+        .ingest(&make_payload("middle"), "middle.log", Some("log"))
+        .unwrap();
+    let p_new = store
+        .ingest(&make_payload("newest"), "newest.log", Some("log"))
+        .unwrap();
+
+    // Rewrite created_unix_ms in manifest.json to deterministic ages:
+    // p_old = 10 days ago, p_mid = 2 days ago, p_new = now.
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let day_ms: u128 = 86_400 * 1000;
+    manifest_val["pages"][&p_old.page.id]["created_unix_ms"] = json!(now_ms - 10 * day_ms);
+    manifest_val["pages"][&p_mid.page.id]["created_unix_ms"] = json!(now_ms - 2 * day_ms);
+    manifest_val["pages"][&p_new.page.id]["created_unix_ms"] = json!(now_ms);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_val).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Dry-run --older-than 7d reports p_old without deleting anything.
+    let dry = store
+        .gc(&GcOptions {
+            max_bytes: None,
+            older_than: Some(parse_duration_spec("7d").unwrap()),
+            dry_run: true,
+        })
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.removed_pages.len(), 1);
+    assert_eq!(dry.removed_pages[0].id, p_old.page.id);
+    assert_eq!(dry.removed_pages[0].reason, "older_than");
+    assert!(
+        dir.join("pages")
+            .join(format!("{}.zlib", p_old.page.id))
+            .exists()
+    );
+    assert!(
+        dir.join("pages")
+            .join(format!("{}.idx.zlib", p_old.page.id))
+            .exists()
+    );
+
+    // 2. Real --older-than 7d deletes p_old (.zlib + .idx.zlib) and updates manifest.
+    let age_gc = store
+        .gc(&GcOptions {
+            max_bytes: None,
+            older_than: Some(parse_duration_spec("7d").unwrap()),
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(age_gc.removed_pages.len(), 1);
+    assert_eq!(age_gc.removed_pages[0].id, p_old.page.id);
+    assert_eq!(age_gc.remaining_pages, 2);
+    assert!(
+        !dir.join("pages")
+            .join(format!("{}.zlib", p_old.page.id))
+            .exists()
+    );
+    assert!(
+        !dir.join("pages")
+            .join(format!("{}.idx.zlib", p_old.page.id))
+            .exists()
+    );
+
+    // 3. Size-based GC (--max-mb / max_bytes): allow only p_new's disk size so p_mid is evicted first.
+    let newest_disk = store.page_disk_bytes(&p_new.page.id);
+    let size_gc = store
+        .gc(&GcOptions {
+            max_bytes: Some(newest_disk),
+            older_than: None,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(size_gc.removed_pages.len(), 1);
+    assert_eq!(size_gc.removed_pages[0].id, p_mid.page.id);
+    assert_eq!(size_gc.removed_pages[0].reason, "max_size");
+    assert_eq!(size_gc.remaining_pages, 1);
+    assert!(
+        !dir.join("pages")
+            .join(format!("{}.zlib", p_mid.page.id))
+            .exists()
+    );
+    assert!(
+        !dir.join("pages")
+            .join(format!("{}.idx.zlib", p_mid.page.id))
+            .exists()
+    );
+    assert!(
+        dir.join("pages")
+            .join(format!("{}.zlib", p_new.page.id))
+            .exists()
+    );
+    assert!(
+        dir.join("pages")
+            .join(format!("{}.idx.zlib", p_new.page.id))
+            .exists()
+    );
+
+    let reopened = PageStore::open(&dir).unwrap();
+    let remaining = reopened.list_pages();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, p_new.page.id);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

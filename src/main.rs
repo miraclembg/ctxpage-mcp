@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
-use ctxpage_mcp::bench::run_1m_benchmark;
+use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
 use ctxpage_mcp::http::{HttpMcpConfig, serve_http};
 use ctxpage_mcp::mcp::McpServer;
 use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
-use ctxpage_mcp::store::PageStore;
+use ctxpage_mcp::store::{GcOptions, PageStore, parse_duration_spec};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -13,10 +13,10 @@ use std::path::PathBuf;
 #[command(
     name = "ctxpage-mcp",
     version,
-    about = "Single-binary Rust 1M-context virtual memory MCP server & CLI (lossless format-aware paging)."
+    about = "Local MCP server and CLI in safe Rust for disk-backed paging and search over large logs, JSON, HTML, diffs, and code."
 )]
 struct Cli {
-    /// Directory for compressed page store & BM25 index (default: $CTXPAGE_DIR or ~/.ctxpage)
+    /// Directory for compressed page store & per-page BM25 index (default: $CTXPAGE_DIR or ~/.ctxpage)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
@@ -102,12 +102,32 @@ enum Commands {
         /// Optional specific page_id; omits to clear all
         page_id: Option<String>,
     },
-    /// Run the built-in reproducible 1M+ token benchmark suite
-    Bench,
+    /// Prune oldest stored pages by age and/or total store size limit
+    Gc {
+        /// Maximum total store size in MiB (deletes oldest pages until at or under this limit)
+        #[arg(long)]
+        max_mb: Option<f64>,
+        /// Delete pages older than this duration (e.g. 7d, 24h, 30m, 45s)
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Preview which pages would be deleted without modifying the store
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Run the built-in synthetic benchmark suite, or benchmark a real file/directory with --path
+    Bench {
+        /// Real file or directory (logs, JSON, HTML, source code, etc.) to benchmark
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Optional search query to run against benchmarked files (auto-selected per file if omitted)
+        #[arg(long)]
+        query: Option<String>,
+    },
 }
 
 fn home_dir() -> PathBuf {
     std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -332,11 +352,97 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Bench => {
+        Commands::Gc {
+            max_mb,
+            older_than,
+            dry_run,
+        } => {
+            let max_bytes = match max_mb {
+                Some(mb) => {
+                    if !mb.is_finite() || mb < 0.0 {
+                        return Err("--max-mb must be a non-negative finite number".to_string());
+                    }
+                    Some((mb * 1024.0 * 1024.0).round() as u64)
+                }
+                None => None,
+            };
+            let older_than_dur = match older_than {
+                Some(spec) => Some(parse_duration_spec(&spec)?),
+                None => None,
+            };
+            let mut store = PageStore::open(&data_dir)?;
+            let report = store.gc(&GcOptions {
+                max_bytes,
+                older_than: older_than_dur,
+                dry_run,
+            })?;
+
+            let verb = if report.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            };
+            for p in &report.removed_pages {
+                println!(
+                    "{verb}  {}  {:>9} B  ({:<10})  {}",
+                    p.id, p.disk_bytes, p.reason, p.label
+                );
+            }
+            let prefix = if report.dry_run { "gc (dry-run)" } else { "gc" };
+            println!(
+                "{prefix}: {verb} {}/{} page(s), {} B (remaining: {} page(s), {} B)",
+                report.removed_pages.len(),
+                report.scanned_pages,
+                report.freed_bytes,
+                report.remaining_pages,
+                report.remaining_bytes
+            );
+            Ok(())
+        }
+        Commands::Bench { path, query } => {
             let bench_dir =
                 std::env::temp_dir().join(format!("ctxpage-bench-{}", std::process::id()));
-            let rows = run_1m_benchmark(&bench_dir)?;
+            if let Some(target) = path {
+                let res = run_path_benchmark(&target, &bench_dir, query.as_deref());
+                let _ = std::fs::remove_dir_all(&bench_dir);
+                let report = res?;
+
+                println!(
+                    "| File | Format | Raw Tokens | Delivered Tokens | Reduction | Ingest | Query | Disk Ratio |"
+                );
+                println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+                for r in &report.rows {
+                    println!(
+                        "| {} | {} | {} | {} | {:.2}% | {:.1} ms | {:.2} ms | {:.2}x |",
+                        r.path,
+                        r.format.as_str(),
+                        r.raw_tokens,
+                        r.delivered_tokens,
+                        r.reduction_pct,
+                        r.ingest_ms,
+                        r.query_ms,
+                        r.compression_ratio,
+                    );
+                }
+                println!(
+                    "\nTotal across {} file(s) (skipped {}): {} raw tokens -> {} delivered tokens ({:.2}% reduction), {} B raw -> {} B on disk ({:.2}x ratio), ingest {:.1} ms, query {:.2} ms",
+                    report.rows.len(),
+                    report.skipped_files,
+                    report.total_raw_tokens,
+                    report.total_delivered_tokens,
+                    report.total_reduction_pct,
+                    report.total_raw_bytes,
+                    report.total_disk_bytes,
+                    report.total_compression_ratio,
+                    report.total_ingest_ms,
+                    report.total_query_ms,
+                );
+                return Ok(());
+            }
+
+            let res = run_1m_benchmark(&bench_dir);
             let _ = std::fs::remove_dir_all(&bench_dir);
+            let rows = res?;
 
             println!(
                 "| Workload | Raw Tokens | Delivered Tokens | Saved | Ingest | Query | Disk Ratio | Needle Recall |"

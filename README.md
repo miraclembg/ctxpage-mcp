@@ -2,7 +2,7 @@
 
 Local MCP server and CLI in safe Rust for disk-backed paging and search over large logs, JSON, HTML, diffs, and source files.
 
-Single 2.8 MB binary. No Node.js, no Python, no `unsafe` Rust (`#![forbid(unsafe_code)]`), and no API proxy intercepting provider keys.
+Single 2.9 MB binary. No Node.js, no Python, no `unsafe` Rust (`#![forbid(unsafe_code)]`), and no API proxy intercepting provider keys.
 
 ## What it does
 
@@ -12,13 +12,16 @@ Large command outputs, logs, API dumps, and DOM snapshots fill up an LLM context
 - **JSON / JSONL:** prints a compact schema and supports dot/bracket/wildcard `json_path` lookups (`items[4210]`, `users.*.email`).
 - **HTML:** strips `<script>`, `<style>`, `<svg>`, `<noscript>`, and comments, extracts headings, and supports `page_read(..., as_markdown=true)`.
 - **Diffs, code, Markdown, CSV:** lists changed files, symbol definitions, headings, or columns.
-- **Search:** pure-Rust BM25 over 64-line overlapping chunks, plus regex search.
+- **Search:** pure-Rust BM25 stored as per-page compressed indices (`pages/<id>.idx.zlib`) over 64-line overlapping chunks, plus regex search.
+- **Maintenance:** bounded-disk garbage collection (`ctxpage-mcp gc`) and cooperative `manifest.lock` locking for concurrent CLI/MCP access.
 
 Works with any MCP client (Claude Code, Cursor, Gemini CLI, Codex CLI, OpenCode, or local `llama.cpp` / Ollama hosts).
 
 ## Install
 
-Build from source (Rust 1.85+):
+Download a prebuilt stripped release binary and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases) (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, Windows `x86_64`).
+
+Or build from source (Rust 1.85+):
 
 ```bash
 git clone https://github.com/miraclembg/ctxpage-mcp.git
@@ -116,28 +119,56 @@ ctxpage-mcp read pg_9876543210ab --json-path "items[4210]"
 
 ctxpage-mcp list
 ctxpage-mcp stats
+
+# Prune oldest pages first (deletes .zlib and .idx.zlib, updates manifest)
+ctxpage-mcp gc --older-than 7d --dry-run
+ctxpage-mcp gc --max-mb 100 --older-than 24h
+
+# Benchmark built-in synthetic workloads or a real file/directory
+ctxpage-mcp bench
+ctxpage-mcp bench --path /var/log/app.log
+ctxpage-mcp bench --path ./src
 ```
 
-## Synthetic benchmark
+## Benchmarks
 
-Run `./target/release/ctxpage-mcp bench` to reproduce locally. These inputs are synthetic (repetitive logs, generated JSON/code/HTML with one buried needle per workload) and test ingest latency, query latency, compression, and exact needle recall.
+Measured locally on Intel Xeon @ 2.30GHz (2 vCPU, Linux x86_64), 2.9 MB stripped release binary. Disk ratio counts total on-disk bytes per page (`pages/<id>.zlib` + `pages/<id>.idx.zlib`).
 
-Measured on Intel Xeon @ 2.30GHz (2 vCPU, Linux x86_64), 2.8 MB release binary, ~45 MB peak RSS:
+### Synthetic benchmark (`./target/release/ctxpage-mcp bench`)
+
+These inputs are synthetic (repetitive logs, generated JSON/code/HTML with one buried needle per workload) and test ingest latency, query latency, total disk ratio, and exact needle recall:
 
 | Workload | Raw Tokens | Delivered Tokens | Saved | Ingest | Query | Disk Ratio | Needle Recall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Synthetic server log (52K lines) | 3,104,413 | 804 | 99.97% | 587.1 ms | 27.41 ms | 8.4x | PASS |
-| Synthetic JSON dump (6K objects) | 270,020 | 196 | 99.93% | 91.6 ms | 10.29 ms | 18.3x | PASS |
-| Synthetic Rust source (1.2K fns) | 82,711 | 370 | 99.55% | 50.2 ms | 0.63 ms | 25.7x | PASS |
-| Synthetic HTML DOM (600 cards + scripts) | 41,970 | 528 | 98.74% | 35.4 ms | 0.44 ms | 21.1x | PASS |
+| Synthetic server log (52K lines) | 3,104,413 | 804 | 99.97% | 570.9 ms | 24.87 ms | 3.2x | PASS |
+| Synthetic JSON dump (6K objects) | 270,020 | 196 | 99.93% | 35.2 ms | 10.54 ms | 10.0x | PASS |
+| Synthetic Rust source (1.2K fns) | 82,711 | 370 | 99.55% | 12.0 ms | 1.28 ms | 9.5x | PASS |
+| Synthetic HTML DOM (600 cards + scripts) | 41,970 | 528 | 98.74% | 9.3 ms | 1.18 ms | 11.0x | PASS |
 
 Total across the four synthetic workloads: 3,499,114 estimated raw tokens to 1,898 delivered tokens (99.95% reduction), 4/4 needles recalled.
 
+### Real-world benchmark (`./target/release/ctxpage-mcp bench --path .`)
+
+Run against this repository itself (25 text files, 210,446 B raw -> 125,874 B on disk, 1.67x total disk ratio, 37.1 ms total ingest, 15.65 ms total query, 77,319 raw tokens -> 5,985 delivered tokens, 92.26% overall reduction). Selected rows showing both large and small files:
+
+| File | Format | Raw Tokens | Delivered Tokens | Reduction | Ingest | Query | Disk Ratio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `src/store.rs` | code | 12,787 | 406 | 96.82% | 4.0 ms | 0.76 ms | 1.91x |
+| `src/analyzer.rs` | code | 10,495 | 459 | 95.63% | 2.8 ms | 0.75 ms | 1.87x |
+| `tests/integration.rs` | code | 9,177 | 297 | 96.76% | 2.7 ms | 0.55 ms | 1.68x |
+| `Cargo.lock` | markdown | 4,275 | 180 | 95.79% | 1.6 ms | 0.40 ms | 1.63x |
+| `README.md` | markdown | 2,212 | 367 | 83.41% | 1.5 ms | 0.57 ms | 0.94x |
+| `scripts/install.sh` | code | 178 | 202 | -13.48% | 0.8 ms | 0.64 ms | 0.79x |
+| `src/lib.rs` | code | 57 | 137 | -140.35% | 1.1 ms | 0.58 ms | 0.51x |
+| `.gitignore` | text | 17 | 74 | -335.29% | 1.6 ms | 0.68 ms | 0.19x |
+
+As the small-file rows show, paging has fixed overhead (summary + search snippet) and loses tokens on files smaller than ~300 tokens. It is intended for large outputs, logs, and files where only a subset of lines is needed.
+
 ## Limits and trade-offs
 
-- **Synthetic benchmark caveat:** Real-world savings depend on how much of a file the task actually needs. If a task requires reading an entire file sequentially, paging adds an extra tool round-trip rather than saving tokens.
+- **Not for tiny files or full-file reads:** If a file is only a few hundred tokens, or a task requires reading the entire file sequentially, paging adds summary/tool overhead instead of saving tokens.
 - **Approximate token counts:** `estimate_tokens` uses a fast BPE-like heuristic (~4 chars/token on identifiers, ~2 chars/token on symbols) instead of shipping model-specific tokenizer tables.
-- **Store scale:** The BM25 inverted index is serialized to `index.json` on ingest and delete. It is built for per-session or per-project stores (up to a few million tokens), not multi-gigabyte archives.
+- **Cross-page BM25 search:** Ingest and delete are O(1) with respect to other pages via per-page `pages/<id>.idx.zlib` files, but searching across all pages without `page_id` loads each active page's index on first use. Use `ctxpage-mcp gc` to keep the active store bounded.
 - **Lexical search only:** Retrieval uses BM25 and regex, not semantic embeddings.
 
 ## Security

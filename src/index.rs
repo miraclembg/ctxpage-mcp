@@ -12,6 +12,167 @@ pub struct ChunkRecord {
     pub token_len: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageChunk {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub token_len: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PageIndex {
+    pub page_id: String,
+    pub chunks: Vec<PageChunk>,
+    /// term -> list of (local_chunk_idx, term_freq)
+    pub postings: HashMap<String, Vec<(usize, u32)>>,
+    pub total_chunk_tokens: usize,
+}
+
+impl PageIndex {
+    /// Split `content` into overlapping line chunks and build a self-contained per-page BM25 index.
+    pub fn build(page_id: &str, content: &str) -> Self {
+        let lines: Vec<&str> = content.lines().collect();
+        let mut idx = Self {
+            page_id: page_id.to_string(),
+            chunks: Vec::new(),
+            postings: HashMap::new(),
+            total_chunk_tokens: 0,
+        };
+        if lines.is_empty() {
+            return idx;
+        }
+
+        let step = DEFAULT_CHUNK_LINES
+            .saturating_sub(DEFAULT_OVERLAP_LINES)
+            .max(1);
+        let mut start = 0;
+
+        while start < lines.len() {
+            let end = (start + DEFAULT_CHUNK_LINES).min(lines.len());
+            let mut tf: HashMap<String, u32> = HashMap::new();
+            let mut token_len = 0usize;
+
+            for &line in &lines[start..end] {
+                for term in tokenize_terms(line) {
+                    token_len += 1;
+                    *tf.entry(term).or_insert(0) += 1;
+                }
+            }
+
+            let chunk_idx = idx.chunks.len();
+            idx.chunks.push(PageChunk {
+                start_line: start + 1,
+                end_line: end,
+                token_len,
+            });
+            idx.total_chunk_tokens += token_len;
+
+            for (term, freq) in tf {
+                idx.postings
+                    .entry(term)
+                    .or_default()
+                    .push((chunk_idx, freq));
+            }
+
+            if end == lines.len() {
+                break;
+            }
+            start += step;
+        }
+
+        idx
+    }
+}
+
+/// BM25 search across one or more per-page indices. Returns `(ChunkRecord, score)` sorted descending.
+pub fn search_page_indices(
+    pages: &[&PageIndex],
+    query: &str,
+    limit: usize,
+) -> Vec<(ChunkRecord, f64)> {
+    if pages.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let total_chunks: usize = pages.iter().map(|p| p.chunks.len()).sum();
+    if total_chunks == 0 {
+        return Vec::new();
+    }
+    let q_terms = tokenize_terms(query);
+    if q_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let n_docs = total_chunks as f64;
+    let total_tokens: usize = pages.iter().map(|p| p.total_chunk_tokens).sum();
+    let avg_dl = (total_tokens as f64 / n_docs).max(1.0);
+    let k1 = 1.5_f64;
+    let b = 0.75_f64;
+
+    let mut scores: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut seen_terms: HashMap<String, ()> = HashMap::new();
+
+    for term in q_terms {
+        if seen_terms.insert(term.clone(), ()).is_some() {
+            continue;
+        }
+        let df_count: usize = pages
+            .iter()
+            .filter_map(|p| p.postings.get(&term).map(Vec::len))
+            .sum();
+        if df_count == 0 {
+            continue;
+        }
+        let df = df_count as f64;
+        let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+
+        for (page_idx, page) in pages.iter().enumerate() {
+            let Some(posting) = page.postings.get(&term) else {
+                continue;
+            };
+            for &(chunk_idx, freq) in posting {
+                let Some(chunk) = page.chunks.get(chunk_idx) else {
+                    continue;
+                };
+                let tf = freq as f64;
+                let dl = chunk.token_len as f64;
+                let denom = tf + k1 * (1.0 - b + b * (dl / avg_dl));
+                let delta = idf * ((tf * (k1 + 1.0)) / denom);
+                *scores.entry((page_idx, chunk_idx)).or_insert(0.0) += delta;
+            }
+        }
+    }
+
+    let mut ranked: Vec<((usize, usize), f64)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| pages[a.0.0].page_id.cmp(&pages[b.0.0].page_id))
+            .then_with(|| {
+                pages[a.0.0].chunks[a.0.1]
+                    .start_line
+                    .cmp(&pages[b.0.0].chunks[b.0.1].start_line)
+            })
+    });
+
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|((page_idx, chunk_idx), sc)| {
+            let page = pages[page_idx];
+            let chunk = &page.chunks[chunk_idx];
+            (
+                ChunkRecord {
+                    page_id: page.page_id.clone(),
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    token_len: chunk.token_len,
+                },
+                (sc * 1000.0).round() / 1000.0,
+            )
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Bm25Index {
     pub chunks: Vec<ChunkRecord>,
@@ -23,6 +184,50 @@ pub struct Bm25Index {
 impl Bm25Index {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Extract a self-contained `PageIndex` for `page_id` from a legacy monolithic `index.json`.
+    pub fn extract_page_index(&self, page_id: &str) -> Option<PageIndex> {
+        let mut old_to_local: HashMap<usize, usize> = HashMap::new();
+        let mut chunks = Vec::new();
+        let mut total_chunk_tokens = 0usize;
+
+        for (old_idx, chunk) in self.chunks.iter().enumerate() {
+            if chunk.page_id == page_id {
+                let local_idx = chunks.len();
+                old_to_local.insert(old_idx, local_idx);
+                total_chunk_tokens += chunk.token_len;
+                chunks.push(PageChunk {
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    token_len: chunk.token_len,
+                });
+            }
+        }
+
+        if chunks.is_empty() {
+            return None;
+        }
+
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        for (term, list) in &self.postings {
+            let mut local_list = Vec::new();
+            for &(old_idx, freq) in list {
+                if let Some(&local_idx) = old_to_local.get(&old_idx) {
+                    local_list.push((local_idx, freq));
+                }
+            }
+            if !local_list.is_empty() {
+                postings.insert(term.clone(), local_list);
+            }
+        }
+
+        Some(PageIndex {
+            page_id: page_id.to_string(),
+            chunks,
+            postings,
+            total_chunk_tokens,
+        })
     }
 
     /// Split `content` into overlapping line chunks and index them. Returns number of chunks added.
