@@ -1,0 +1,807 @@
+use crate::types::FormatKind;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+/// Approximate BPE token count without loading a vocabulary table.
+/// Calibrated against cl100k/o200k averages: identifier runs (~4 chars/tok),
+/// symbol runs (~2 chars/tok), indentation runs (>=4 spaces), and newlines.
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut tokens: usize = 0;
+    let mut i = 0;
+    while i < n {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens += (i - start).div_ceil(4);
+        } else if b == b'\n' {
+            tokens += 1;
+            i += 1;
+        } else if b.is_ascii_whitespace() {
+            let start = i;
+            while i < n && bytes[i].is_ascii_whitespace() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            // Single inter-word spaces are normally merged with adjacent tokens in BPE;
+            // only count indentation runs of 4+ spaces/tabs.
+            let run = i - start;
+            if run >= 4 {
+                tokens += run / 4;
+            }
+        } else if b >= 0x80 {
+            let start = i;
+            while i < n && bytes[i] >= 0x80 {
+                i += 1;
+            }
+            tokens += (i - start).div_ceil(3);
+        } else {
+            let start = i;
+            while i < n
+                && bytes[i] < 0x80
+                && !bytes[i].is_ascii_alphanumeric()
+                && bytes[i] != b'_'
+                && !bytes[i].is_ascii_whitespace()
+            {
+                i += 1;
+            }
+            tokens += (i - start).div_ceil(2);
+        }
+    }
+    tokens.max(1)
+}
+
+/// Auto-detect content format from filename/label hint and content inspection.
+pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) -> FormatKind {
+    if let Some(hint) = explicit_hint
+        && let Some(kind) = FormatKind::parse_hint(hint)
+    {
+        return kind;
+    }
+
+    let lower_label = label.to_ascii_lowercase();
+    if lower_label.ends_with(".jsonl") || lower_label.ends_with(".ndjson") {
+        return FormatKind::Jsonl;
+    }
+    if lower_label.ends_with(".json") {
+        return FormatKind::Json;
+    }
+    if lower_label.ends_with(".diff") || lower_label.ends_with(".patch") {
+        return FormatKind::Diff;
+    }
+    if lower_label.ends_with(".log") {
+        return FormatKind::Log;
+    }
+    if lower_label.ends_with(".md") || lower_label.ends_with(".markdown") {
+        return FormatKind::Markdown;
+    }
+    if lower_label.ends_with(".html") || lower_label.ends_with(".htm") {
+        return FormatKind::Html;
+    }
+    if lower_label.ends_with(".csv") || lower_label.ends_with(".tsv") {
+        return FormatKind::Csv;
+    }
+    for ext in [
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".c", ".h", ".cpp",
+        ".cc", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".sql", ".toml", ".yaml", ".yml",
+    ] {
+        if lower_label.ends_with(ext) {
+            return FormatKind::Code;
+        }
+    }
+
+    let trimmed = content.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return FormatKind::Json;
+    }
+
+    let trimmed_lower: String = trimmed
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if trimmed_lower.starts_with("<!doctype html")
+        || trimmed_lower.starts_with("<html")
+        || (trimmed_lower.contains("<head") && trimmed_lower.contains("<body"))
+        || (trimmed_lower.contains("<div") && trimmed_lower.contains("</div>"))
+    {
+        return FormatKind::Html;
+    }
+
+    let sample_lines: Vec<&str> = content.lines().take(25).collect();
+    if sample_lines.is_empty() {
+        return FormatKind::Text;
+    }
+
+    // JSONL check: at least 2 non-empty lines and >=80% parse as JSON objects
+    let non_empty: Vec<&str> = sample_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.len() >= 2 {
+        let json_lines = non_empty
+            .iter()
+            .filter(|l| l.trim_start().starts_with('{') && serde_json::from_str::<Value>(l).is_ok())
+            .count();
+        if json_lines * 10 >= non_empty.len() * 8 {
+            return FormatKind::Jsonl;
+        }
+    }
+
+    // Diff check
+    let diff_markers = sample_lines
+        .iter()
+        .filter(|l| {
+            l.starts_with("diff --git ")
+                || l.starts_with("@@ ")
+                || l.starts_with("--- a/")
+                || l.starts_with("+++ b/")
+        })
+        .count();
+    if diff_markers >= 2 {
+        return FormatKind::Diff;
+    }
+
+    // Log check (timestamps or severity tokens)
+    let log_lines = sample_lines
+        .iter()
+        .filter(|l| looks_like_log_line(l))
+        .count();
+    if log_lines * 10 >= sample_lines.len().max(1) * 4 {
+        return FormatKind::Log;
+    }
+
+    // Code check
+    let code_lines = sample_lines
+        .iter()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("def ")
+                || t.starts_with("async def ")
+                || t.starts_with("class ")
+                || t.starts_with("import ")
+                || t.starts_with("from ")
+                || t.starts_with("function ")
+                || t.starts_with("export ")
+                || t.starts_with("package ")
+                || t.starts_with("#include ")
+        })
+        .count();
+    if code_lines >= 2 {
+        return FormatKind::Code;
+    }
+
+    // Markdown check
+    let md_headings = sample_lines
+        .iter()
+        .filter(|l| l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### "))
+        .count();
+    if md_headings >= 2 {
+        return FormatKind::Markdown;
+    }
+
+    // CSV check
+    if non_empty.len() >= 3 {
+        let first_commas = non_empty[0].matches(',').count();
+        if first_commas >= 2
+            && non_empty
+                .iter()
+                .take(10)
+                .all(|l| l.matches(',').count() == first_commas)
+        {
+            return FormatKind::Csv;
+        }
+    }
+
+    FormatKind::Text
+}
+
+fn looks_like_log_line(line: &str) -> bool {
+    static LOG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = LOG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|^\[\d{2}:\d{2}:\d{2}\]|\b(ERROR|WARN|WARNING|INFO|DEBUG|TRACE|FATAL|PANIC|CRITICAL|Exception|Traceback)\b)",
+        )
+        .expect("valid log regex")
+    });
+    re.is_match(line)
+}
+
+/// Produce a compact, high-signal structural summary tailored to the detected format.
+pub fn summarize_content(content: &str, format: FormatKind, label: &str) -> String {
+    let total_lines = content.lines().count();
+    let raw_tokens = estimate_tokens(content);
+    let header = format!(
+        "[format={} | lines={} | est_tokens={} | label={}]",
+        format.as_str(),
+        total_lines,
+        raw_tokens,
+        label
+    );
+
+    let body = match format {
+        FormatKind::Log => summarize_log(content),
+        FormatKind::Json => summarize_json(content),
+        FormatKind::Jsonl => summarize_jsonl(content),
+        FormatKind::Diff => summarize_diff(content),
+        FormatKind::Code => summarize_code(content),
+        FormatKind::Markdown => summarize_markdown(content),
+        FormatKind::Html => summarize_html(content),
+        FormatKind::Csv => summarize_csv(content),
+        FormatKind::Text => summarize_text(content),
+    };
+
+    format!("{header}\n{body}")
+}
+
+fn normalize_log_pattern(line: &str) -> String {
+    static PATS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let pats = PATS.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+                    .expect("ts regex"),
+                "<TS>",
+            ),
+            (
+                Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+                    .expect("uuid regex"),
+                "<UUID>",
+            ),
+            (
+                Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b").expect("ip regex"),
+                "<IP>",
+            ),
+            (
+                Regex::new(r"\b0x[0-9a-fA-F]+\b").expect("hex regex"),
+                "<HEX>",
+            ),
+            (
+                Regex::new(r"\b\d+(?:\.\d+)?(?:ms|us|ns|s|KB|MB|GB|B|%)?\b").expect("num regex"),
+                "<N>",
+            ),
+        ]
+    });
+
+    let mut out = line.trim().to_string();
+    for (re, repl) in pats {
+        out = re.replace_all(&out, *repl).into_owned();
+    }
+    if out.len() > 140 {
+        let truncated: String = out.chars().take(140).collect();
+        format!("{truncated}...")
+    } else {
+        out
+    }
+}
+
+fn summarize_log(content: &str) -> String {
+    let mut errors = 0usize;
+    let mut warns = 0usize;
+    let mut infos = 0usize;
+
+    // pattern -> (count, first_line, last_line, is_error)
+    let mut clusters: HashMap<String, (usize, usize, usize, bool)> = HashMap::new();
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let is_err = upper.contains("ERROR")
+            || upper.contains("FATAL")
+            || upper.contains("PANIC")
+            || upper.contains("CRITICAL")
+            || upper.contains("EXCEPTION")
+            || upper.contains("TRACEBACK");
+        if is_err {
+            errors += 1;
+        } else if upper.contains("WARN") {
+            warns += 1;
+        } else if upper.contains("INFO") {
+            infos += 1;
+        }
+
+        let pat = normalize_log_pattern(trimmed);
+        let entry = clusters.entry(pat).or_insert((0, line_no, line_no, is_err));
+        entry.0 += 1;
+        entry.2 = line_no;
+        entry.3 = entry.3 || is_err;
+    }
+
+    let mut ranked: Vec<(String, usize, usize, usize, bool)> = clusters
+        .into_iter()
+        .map(|(p, (c, first, last, err))| (p, c, first, last, err))
+        .collect();
+    // Errors first, then highest frequency
+    ranked.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = format!(
+        "Log summary: errors={errors}, warnings={warns}, info={infos}, unique_patterns={}\nTop deduplicated patterns:",
+        ranked.len()
+    );
+    for (pat, count, first, last, is_err) in ranked.into_iter().take(12) {
+        let tag = if is_err { "[ERR]" } else { "[LOG]" };
+        out.push_str(&format!("\n  {tag} x{count} (L{first}..L{last}): {pat}"));
+    }
+    out
+}
+
+fn describe_json_schema(val: &Value, depth: usize) -> String {
+    if depth >= 3 {
+        return match val {
+            Value::Null => "null".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::Number(_) => "number".to_string(),
+            Value::String(_) => "string".to_string(),
+            Value::Array(a) => format!("array[{}]", a.len()),
+            Value::Object(m) => format!("object({} keys)", m.len()),
+        };
+    }
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "bool".to_string(),
+        Value::Number(_) => "number".to_string(),
+        Value::String(s) => format!("string(len={})", s.len()),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                "array[0]".to_string()
+            } else {
+                format!(
+                    "array[{}]<{}>",
+                    arr.len(),
+                    describe_json_schema(&arr[0], depth + 1)
+                )
+            }
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            for (k, v) in map.iter().take(10) {
+                parts.push(format!("{k}: {}", describe_json_schema(v, depth + 1)));
+            }
+            if map.len() > 10 {
+                parts.push(format!("...(+{} keys)", map.len() - 10));
+            }
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn summarize_json(content: &str) -> String {
+    match serde_json::from_str::<Value>(content) {
+        Ok(val) => {
+            let schema = describe_json_schema(&val, 0);
+            format!(
+                "JSON schema:\n  {schema}\nTip: use page_read with json_path (e.g. \"items[0].id\" or \"data.*.error\") for exact lossless extraction."
+            )
+        }
+        Err(err) => format!("JSON (parse warning: {err})\n{}", summarize_text(content)),
+    }
+}
+
+fn summarize_jsonl(content: &str) -> String {
+    let mut valid = 0usize;
+    let mut invalid = 0usize;
+    let mut key_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first_schema = String::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => {
+                if valid == 0 {
+                    first_schema = describe_json_schema(&v, 0);
+                }
+                valid += 1;
+                if let Value::Object(map) = v {
+                    for k in map.keys() {
+                        *key_counts.entry(k.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            Err(_) => invalid += 1,
+        }
+    }
+
+    let keys_preview: Vec<String> = key_counts
+        .into_iter()
+        .take(15)
+        .map(|(k, c)| format!("{k}({c})"))
+        .collect();
+
+    format!(
+        "JSONL records: valid={valid}, invalid={invalid}\nFirst record schema: {first_schema}\nObserved keys: {}",
+        keys_preview.join(", ")
+    )
+}
+
+fn summarize_diff(content: &str) -> String {
+    let mut files: Vec<(String, usize, usize, usize)> = Vec::new();
+    let mut current: Option<(String, usize, usize, usize)> = None;
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(prev) = current.take() {
+                files.push(prev);
+            }
+            let name = rest.split_whitespace().last().unwrap_or(rest).to_string();
+            current = Some((name, line_no, 0, 0));
+        } else if let Some(ref mut cur) = current {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                cur.2 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                cur.3 += 1;
+            }
+        }
+    }
+    if let Some(prev) = current.take() {
+        files.push(prev);
+    }
+
+    let mut out = format!("Diff summary: {} files changed", files.len());
+    for (name, start, adds, dels) in files.into_iter().take(20) {
+        out.push_str(&format!("\n  L{start}: {name} (+{adds} / -{dels})"));
+    }
+    out
+}
+
+fn summarize_code(content: &str) -> String {
+    static SYM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SYM_RE.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:export\s+(?:default\s+)?)?(fn|struct|enum|trait|impl|def|class|interface|type|func|function)\s+([A-Za-z_][A-Za-z0-9_<>:]*)",
+        )
+        .expect("sym regex")
+    });
+
+    let mut symbols = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if let Some(caps) = re.captures(line) {
+            symbols.push(format!("L{}: {} {}", idx + 1, &caps[1], &caps[2]));
+        }
+    }
+
+    if symbols.is_empty() {
+        return summarize_text(content);
+    }
+
+    let total = symbols.len();
+    let shown: Vec<String> = symbols.into_iter().take(25).collect();
+    let mut out = format!("Code symbols ({total} total):");
+    for s in shown {
+        out.push_str(&format!("\n  {s}"));
+    }
+    if total > 25 {
+        out.push_str(&format!("\n  ... (+{} more symbols)", total - 25));
+    }
+    out
+}
+
+fn summarize_markdown(content: &str) -> String {
+    let mut headings = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if line.starts_with('#') {
+            headings.push(format!("L{}: {}", idx + 1, line.trim()));
+        }
+    }
+    if headings.is_empty() {
+        return summarize_text(content);
+    }
+    let total = headings.len();
+    let mut out = format!("Markdown outline ({total} headings):");
+    for h in headings.into_iter().take(25) {
+        out.push_str(&format!("\n  {h}"));
+    }
+    out
+}
+
+/// Convert raw HTML / DOM snapshots into clean, compact Markdown (stripping scripts, styles, SVGs, comments, and layout tags).
+pub fn html_to_markdown(html: &str) -> String {
+    static STRIP_BLOCKS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let strip_blocks = STRIP_BLOCKS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?is)<!--.*?-->").expect("comment regex"),
+            Regex::new(r"(?is)<script\b[^>]*>.*?</script>").expect("script regex"),
+            Regex::new(r"(?is)<style\b[^>]*>.*?</style>").expect("style regex"),
+            Regex::new(r"(?is)<svg\b[^>]*>.*?</svg>").expect("svg regex"),
+            Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript>").expect("noscript regex"),
+        ]
+    });
+
+    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    let heading_re = HEADING_RE.get_or_init(|| {
+        Regex::new(r"(?is)<h([1-6])\b[^>]*>(.*?)</h[1-6]>").expect("heading regex")
+    });
+
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    let link_re = LINK_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)
+            .expect("link regex")
+    });
+
+    static LI_RE: OnceLock<Regex> = OnceLock::new();
+    let li_re = LI_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>").expect("li regex"));
+
+    static PRE_OPEN_RE: OnceLock<Regex> = OnceLock::new();
+    let pre_open_re =
+        PRE_OPEN_RE.get_or_init(|| Regex::new(r"(?is)<pre\b[^>]*>").expect("pre open regex"));
+    static PRE_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let pre_close_re =
+        PRE_CLOSE_RE.get_or_init(|| Regex::new(r"(?is)</pre>").expect("pre close regex"));
+
+    static BLOCK_BREAK_RE: OnceLock<Regex> = OnceLock::new();
+    let block_break_re = BLOCK_BREAK_RE.get_or_init(|| {
+        Regex::new(r"(?is)</?(?:p|div|section|article|main|header|footer|nav|aside|tr|table|ul|ol|blockquote|br|hr)\b[^>]*>")
+            .expect("block break regex")
+    });
+
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("tag regex"));
+
+    let mut s = html.to_string();
+    for re in strip_blocks {
+        s = re.replace_all(&s, " ").into_owned();
+    }
+
+    s = heading_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let level: usize = caps[1].parse().unwrap_or(1).clamp(1, 6);
+            let hashes = "#".repeat(level);
+            let inner = tag_re.replace_all(&caps[2], "");
+            let clean = decode_html_entities(inner.trim());
+            format!("\n{hashes} {clean}\n")
+        })
+        .into_owned();
+
+    s = link_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let href = caps[1].trim();
+            let inner = tag_re.replace_all(&caps[2], "");
+            let text = decode_html_entities(inner.trim());
+            if text.is_empty() || href.starts_with("javascript:") {
+                text
+            } else {
+                format!("[{text}]({href})")
+            }
+        })
+        .into_owned();
+
+    s = pre_open_re.replace_all(&s, "\n```\n").into_owned();
+    s = pre_close_re.replace_all(&s, "\n```\n").into_owned();
+    s = li_re.replace_all(&s, "\n- ").into_owned();
+    s = block_break_re.replace_all(&s, "\n").into_owned();
+    s = tag_re.replace_all(&s, "").into_owned();
+    s = decode_html_entities(&s);
+
+    let mut out_lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in s.lines() {
+        let collapsed: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !prev_blank && !out_lines.is_empty() {
+                out_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            out_lines.push(collapsed);
+            prev_blank = false;
+        }
+    }
+    while out_lines.last().is_some_and(String::is_empty) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn summarize_html(content: &str) -> String {
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    let title_re = TITLE_RE
+        .get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").expect("title regex"));
+
+    let title = title_re
+        .captures(content)
+        .map(|c| decode_html_entities(c[1].trim()))
+        .unwrap_or_else(|| "(untitled)".to_string());
+
+    let md = html_to_markdown(content);
+    let raw_tok = estimate_tokens(content);
+    let md_tok = estimate_tokens(&md);
+    let stripped_pct = crate::store::compute_reduction_pct(raw_tok, md_tok);
+
+    let headings: Vec<&str> = md.lines().filter(|l| l.starts_with('#')).take(15).collect();
+    let preview: Vec<&str> = md.lines().filter(|l| !l.is_empty()).take(8).collect();
+
+    let mut out = format!(
+        "HTML title: {title}\nMarkdown conversion: {raw_tok} raw HTML tokens -> {md_tok} clean Markdown tokens ({stripped_pct:.1}% DOM noise stripped)"
+    );
+    if !headings.is_empty() {
+        out.push_str("\nHeadings:");
+        for h in headings {
+            out.push_str(&format!("\n  {h}"));
+        }
+    }
+    if !preview.is_empty() {
+        out.push_str("\nClean Markdown preview:");
+        for line in preview {
+            let clipped: String = line.chars().take(120).collect();
+            out.push_str(&format!("\n  {clipped}"));
+        }
+    }
+    out.push_str(
+        "\nTip: use page_read with as_markdown=true for clean Markdown slices without HTML tags.",
+    );
+    out
+}
+
+fn summarize_csv(content: &str) -> String {
+    let mut lines = content.lines();
+    let header = lines.next().unwrap_or("");
+    let cols: Vec<&str> = header.split(',').map(str::trim).collect();
+    let rows = lines.filter(|l| !l.trim().is_empty()).count();
+    let sample = content.lines().nth(1).unwrap_or("");
+    format!(
+        "CSV summary: rows={rows}, columns={} [{}]\nFirst row sample: {}",
+        cols.len(),
+        cols.into_iter().take(15).collect::<Vec<_>>().join(", "),
+        sample.chars().take(120).collect::<String>()
+    )
+}
+
+fn summarize_text(content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let head: Vec<&str> = lines.iter().copied().take(5).collect();
+    let tail: Vec<&str> = if lines.len() > 8 {
+        lines
+            .iter()
+            .copied()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut out = String::from("Preview (head):");
+    for (i, line) in head.iter().enumerate() {
+        let preview: String = line.chars().take(120).collect();
+        out.push_str(&format!("\n  L{}: {preview}", i + 1));
+    }
+    if !tail.is_empty() {
+        out.push_str("\nPreview (tail):");
+        let base = lines.len().saturating_sub(tail.len());
+        for (i, line) in tail.iter().enumerate() {
+            let preview: String = line.chars().take(120).collect();
+            out.push_str(&format!("\n  L{}: {preview}", base + i + 1));
+        }
+    }
+    out
+}
+
+/// Evaluate a lightweight dot/bracket/wildcard JSON path (e.g. `items[0].name`, `users.*.email`).
+pub fn query_json_path(content: &str, path: &str) -> Result<Value, String> {
+    let root: Value = serde_json::from_str(content).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let tokens = parse_json_path(path)?;
+    let matches = eval_json_path(&root, &tokens);
+    match matches.len() {
+        0 => Ok(Value::Null),
+        1 => Ok(matches[0].clone()),
+        _ => Ok(Value::Array(matches.into_iter().cloned().collect())),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PathStep {
+    Key(String),
+    Index(usize),
+    Wildcard,
+}
+
+fn parse_json_path(path: &str) -> Result<Vec<PathStep>, String> {
+    let trimmed = path.trim().trim_start_matches('$').trim_start_matches('.');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut steps = Vec::new();
+    for segment in trimmed.split('.') {
+        if segment.is_empty() {
+            continue;
+        }
+        let mut rest = segment;
+        while !rest.is_empty() {
+            if let Some(open) = rest.find('[') {
+                if open > 0 {
+                    let key = &rest[..open];
+                    if key == "*" {
+                        steps.push(PathStep::Wildcard);
+                    } else {
+                        steps.push(PathStep::Key(key.to_string()));
+                    }
+                }
+                let close = rest[open..]
+                    .find(']')
+                    .ok_or_else(|| format!("Unclosed '[' in json_path: {path}"))?
+                    + open;
+                let inside = &rest[open + 1..close];
+                if inside == "*" {
+                    steps.push(PathStep::Wildcard);
+                } else {
+                    let idx: usize = inside
+                        .parse()
+                        .map_err(|_| format!("Invalid array index '{inside}' in json_path"))?;
+                    steps.push(PathStep::Index(idx));
+                }
+                rest = &rest[close + 1..];
+            } else {
+                if rest == "*" {
+                    steps.push(PathStep::Wildcard);
+                } else {
+                    steps.push(PathStep::Key(rest.to_string()));
+                }
+                break;
+            }
+        }
+    }
+    Ok(steps)
+}
+
+fn eval_json_path<'a>(root: &'a Value, steps: &[PathStep]) -> Vec<&'a Value> {
+    let mut current = vec![root];
+    for step in steps {
+        let mut next = Vec::new();
+        for val in current {
+            match (step, val) {
+                (PathStep::Key(k), Value::Object(map)) => {
+                    if let Some(v) = map.get(k) {
+                        next.push(v);
+                    }
+                }
+                (PathStep::Index(i), Value::Array(arr)) => {
+                    if let Some(v) = arr.get(*i) {
+                        next.push(v);
+                    }
+                }
+                (PathStep::Wildcard, Value::Array(arr)) => {
+                    next.extend(arr.iter());
+                }
+                (PathStep::Wildcard, Value::Object(map)) => {
+                    next.extend(map.values());
+                }
+                _ => {}
+            }
+        }
+        current = next;
+    }
+    current
+}

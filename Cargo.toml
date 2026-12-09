@@ -1,0 +1,30 @@
+[package]
+name = "ctxpage-mcp"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/miraclembg/ctxpage-mcp"
+description = "Local MCP server and CLI in safe Rust for disk-backed paging and search over large logs, JSON, HTML, diffs, and code."
+keywords = ["mcp", "llm", "context", "paging", "bm25"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

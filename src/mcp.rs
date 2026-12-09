@@ -1,0 +1,583 @@
+use crate::analyzer::estimate_tokens;
+use crate::store::PageStore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+pub struct McpServer {
+    store: PageStore,
+    allow_exec: bool,
+}
+
+impl McpServer {
+    pub fn new(store: PageStore, allow_exec: bool) -> Self {
+        Self { store, allow_exec }
+    }
+
+    pub fn run_stdio(&mut self) -> Result<(), String> {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut writer = BufWriter::new(stdout.lock());
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed to read stdin: {e}"))?;
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                Ok(req) => self.handle_request(req),
+                Err(err) => Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32700,
+                        message: format!("Parse error: {err}"),
+                    }),
+                }),
+            };
+
+            if let Some(reply) = resp {
+                let encoded = serde_json::to_string(&reply)
+                    .map_err(|e| format!("Failed to encode response: {e}"))?;
+                writeln!(writer, "{encoded}")
+                    .map_err(|e| format!("Failed to write stdout: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to flush stdout: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Process a single JSON-RPC message (exposed publicly for integration tests).
+    pub fn handle_raw_json(&mut self, raw: &str) -> Option<Value> {
+        let req: JsonRpcRequest = match serde_json::from_str(raw) {
+            Ok(r) => r,
+            Err(err) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                }));
+            }
+        };
+        self.handle_request(req)
+            .and_then(|r| serde_json::to_value(r).ok())
+    }
+
+    fn handle_request(&mut self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        // Notifications have no `id` and expect no reply
+        let id = req.id?;
+
+        let outcome: Result<Value, (i64, String)> = match req.method.as_str() {
+            "initialize" => Ok(self.handle_initialize(&req.params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(self.handle_tools_list()),
+            "tools/call" => self.handle_tools_call(&req.params),
+            "resources/list" => Ok(self.handle_resources_list()),
+            "resources/read" => self.handle_resources_read(&req.params),
+            other => Err((-32601, format!("Method not found: {other}"))),
+        };
+
+        Some(match outcome {
+            Ok(result) => JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(result),
+                error: None,
+            },
+            Err((code, message)) => JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: None,
+                error: Some(JsonRpcError { code, message }),
+            },
+        })
+    }
+
+    fn handle_initialize(&self, params: &Value) -> Value {
+        let proto = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("2025-03-26");
+
+        json!({
+            "protocolVersion": proto,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false }
+            },
+            "serverInfo": {
+                "name": "ctxpage-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": "ctxpage-mcp keeps massive logs, JSON payloads, diffs, and source files out of your context window. Use page_ingest or page_exec to store large outputs losslessly on disk, page_search (BM25/regex) to find exact lines, and page_read (line range or json_path) to inspect only what you need."
+        })
+    }
+
+    fn handle_tools_list(&self) -> Value {
+        let mut tools = vec![
+            json!({
+                "name": "page_ingest",
+                "description": "Store large text or a local file (100K-1M+ tokens) in the lossless compressed page store, index it for instant BM25/regex search, and return a compact (<1 KB) format-aware structural summary + page_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "Raw text content to ingest (mutually exclusive with file_path)." },
+                        "file_path": { "type": "string", "description": "Local file path to ingest directly from disk without putting it in context first." },
+                        "label": { "type": "string", "description": "Human-readable label (defaults to file_path or 'stdin')." },
+                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format hint; auto-detected if omitted." }
+                    }
+                }
+            }),
+            json!({
+                "name": "page_search",
+                "description": "Search across one or all stored pages using fast BM25 ranking or regex, returning only high-signal snippets with exact line numbers.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string", "description": "Search keywords (BM25) or regular expression (regex mode)." },
+                        "page_id": { "type": "string", "description": "Optional page_id to restrict search to a single page." },
+                        "mode": { "type": "string", "enum": ["bm25", "regex"], "default": "bm25" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
+                        "context_lines": { "type": "integer", "minimum": 0, "maximum": 15, "default": 3 }
+                    }
+                }
+            }),
+            json!({
+                "name": "page_read",
+                "description": "Losslessly read an exact line range, clean Markdown (for HTML pages), or JSON path from a stored page, capped to a safe token budget.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["page_id"],
+                    "properties": {
+                        "page_id": { "type": "string", "description": "Target page_id returned by page_ingest / page_exec / page_list." },
+                        "start_line": { "type": "integer", "minimum": 1, "description": "1-based starting line number (default: 1)." },
+                        "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line number (default: start_line + 79)." },
+                        "json_path": { "type": "string", "description": "Optional JSON path query (e.g. 'items[0].error' or 'users.*.email') for JSON pages." },
+                        "as_markdown": { "type": "boolean", "default": false, "description": "For HTML pages, convert raw HTML to clean Markdown before slicing lines." },
+                        "max_tokens": { "type": "integer", "minimum": 64, "maximum": 16000, "default": 1500 }
+                    }
+                }
+            }),
+            json!({
+                "name": "page_list",
+                "description": "List all stored pages with IDs, labels, detected format, raw token counts, and compressed disk sizes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "name": "page_stats",
+                "description": "Return session & store token-savings telemetry: raw vs delivered tokens, % context reduction, disk compression ratio, and estimated API cost saved.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "name": "page_delete",
+                "description": "Delete a specific stored page by page_id, or clear all pages with clear_all=true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "page_id": { "type": "string", "description": "Specific page_id to remove." },
+                        "clear_all": { "type": "boolean", "default": false, "description": "Set true to delete all stored pages." }
+                    }
+                }
+            }),
+        ];
+
+        if self.allow_exec {
+            tools.push(json!({
+                "name": "page_exec",
+                "description": "Run a local shell command and automatically page-out large stdout/stderr into the lossless page store, returning only exit code + compact structural summary + page_id so noisy test/build/log output never bloats context.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to run via `sh -c`." },
+                        "cwd": { "type": "string", "description": "Optional working directory." },
+                        "label": { "type": "string", "description": "Optional label for the stored page." },
+                        "inline_max_tokens": { "type": "integer", "minimum": 50, "maximum": 4000, "default": 300, "description": "Outputs smaller than this are returned inline; larger outputs are auto-paged." },
+                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": 30 }
+                    }
+                }
+            }));
+        }
+
+        json!({ "tools": tools })
+    }
+
+    fn handle_tools_call(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "Missing tool 'name'".to_string()))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let res: Result<String, String> = match name {
+            "page_ingest" => self.tool_ingest(&args),
+            "page_search" => self.tool_search(&args),
+            "page_read" => self.tool_read(&args),
+            "page_list" => self.tool_list(),
+            "page_stats" => self.tool_stats(),
+            "page_delete" => self.tool_delete(&args),
+            "page_exec" => {
+                if !self.allow_exec {
+                    Err(
+                        "page_exec is disabled (start server with --allow-exec to enable)"
+                            .to_string(),
+                    )
+                } else {
+                    self.tool_exec(&args)
+                }
+            }
+            unknown => Err(format!("Unknown tool: {unknown}")),
+        };
+
+        Ok(match res {
+            Ok(text) => json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }),
+            Err(err) => json!({
+                "content": [{ "type": "text", "text": err }],
+                "isError": true
+            }),
+        })
+    }
+
+    fn tool_ingest(&mut self, args: &Value) -> Result<String, String> {
+        let label_opt = args.get("label").and_then(Value::as_str);
+        let format_hint = args.get("format").and_then(Value::as_str);
+
+        let res = if let Some(path) = args.get("file_path").and_then(Value::as_str) {
+            self.store.ingest_file(path, label_opt, format_hint)?
+        } else if let Some(content) = args.get("content").and_then(Value::as_str) {
+            let label = label_opt.unwrap_or("inline");
+            self.store.ingest(content, label, format_hint)?
+        } else {
+            return Err("Provide either 'content' or 'file_path'".to_string());
+        };
+
+        let status = if res.deduplicated {
+            "deduplicated (already stored)"
+        } else {
+            "stored"
+        };
+        Ok(format!(
+            "page_id: {} ({status})\nraw_tokens: {} -> summary_tokens: {} ({:.2}% context saved)\ndisk: {} B raw -> {} B compressed\n\n{}",
+            res.page.id,
+            res.page.raw_tokens,
+            res.summary_tokens,
+            res.reduction_pct,
+            res.page.raw_bytes,
+            res.page.compressed_bytes,
+            res.page.summary
+        ))
+    }
+
+    fn tool_search(&mut self, args: &Value) -> Result<String, String> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing required argument 'query'".to_string())?;
+        let page_id = args.get("page_id").and_then(Value::as_str);
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("bm25");
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+        let context_lines = args
+            .get("context_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(3) as usize;
+
+        let hits = self
+            .store
+            .search(query, page_id, mode, limit, context_lines)?;
+
+        if hits.is_empty() {
+            return Ok(format!(
+                "No matches found for query '{query}' (mode={mode})."
+            ));
+        }
+
+        let mut out = format!(
+            "Found {} match(es) for '{query}' (mode={mode}):\n",
+            hits.len()
+        );
+        for (i, hit) in hits.iter().enumerate() {
+            out.push_str(&format!(
+                "\n[#{idx}] page={} ({}, {}) L{}..L{} score={:.3}\n{}\n",
+                hit.page_id,
+                hit.label,
+                hit.format.as_str(),
+                hit.start_line,
+                hit.end_line,
+                hit.score,
+                hit.snippet,
+                idx = i + 1
+            ));
+        }
+        Ok(out)
+    }
+
+    fn tool_read(&mut self, args: &Value) -> Result<String, String> {
+        let page_id = args
+            .get("page_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing required argument 'page_id'".to_string())?;
+        let start_line = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let end_line = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let json_path = args.get("json_path").and_then(Value::as_str);
+        let as_markdown = args
+            .get("as_markdown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(1500) as usize;
+
+        let slice = self.store.read_slice(
+            page_id,
+            start_line,
+            end_line,
+            json_path,
+            as_markdown,
+            max_tokens,
+        )?;
+        let trunc_note = if slice.truncated {
+            " [TRUNCATED at max_tokens cap]"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "page={} ({}) lines={}..{}/{} delivered_tokens={}{trunc_note}\n\n{}",
+            slice.page_id,
+            slice.label,
+            slice.start_line,
+            slice.end_line,
+            slice.total_lines,
+            slice.delivered_tokens,
+            slice.content
+        ))
+    }
+
+    pub fn telemetry_json(&self) -> Value {
+        serde_json::to_value(self.store.telemetry()).unwrap_or_else(|_| json!({}))
+    }
+
+    fn tool_list(&self) -> Result<String, String> {
+        let pages = self.store.list_pages();
+        if pages.is_empty() {
+            return Ok("No pages stored yet.".to_string());
+        }
+        let mut out = format!("Stored pages ({}):\n", pages.len());
+        for p in pages {
+            out.push_str(&format!(
+                "- {} | {} | format={} | lines={} | raw_tokens={} | disk={} B (raw {} B)\n",
+                p.id,
+                p.label,
+                p.format.as_str(),
+                p.line_count,
+                p.raw_tokens,
+                p.compressed_bytes,
+                p.raw_bytes
+            ));
+        }
+        Ok(out)
+    }
+
+    fn tool_stats(&self) -> Result<String, String> {
+        let t = self.store.telemetry();
+        serde_json::to_string_pretty(&t).map_err(|e| format!("Serialize error: {e}"))
+    }
+
+    fn tool_delete(&mut self, args: &Value) -> Result<String, String> {
+        if args
+            .get("clear_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let n = self.store.clear_all()?;
+            return Ok(format!("Cleared {n} page(s)."));
+        }
+        let page_id = args
+            .get("page_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Provide 'page_id' or 'clear_all: true'".to_string())?;
+        let removed = self.store.delete_page(page_id)?;
+        if removed {
+            Ok(format!("Deleted page {page_id}."))
+        } else {
+            Ok(format!("Page {page_id} not found."))
+        }
+    }
+
+    fn tool_exec(&mut self, args: &Value) -> Result<String, String> {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing required argument 'command'".to_string())?;
+        let cwd = args.get("cwd").and_then(Value::as_str);
+        let label = args.get("label").and_then(Value::as_str).unwrap_or(command);
+        let inline_max_tokens = args
+            .get("inline_max_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(300) as usize;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 300);
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(command)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn command: {e}"))?;
+
+        let deadline = Duration::from_secs(timeout_secs);
+        loop {
+            if let Some(_status) = child.try_wait().map_err(|e| format!("Wait error: {e}"))? {
+                break;
+            }
+            if started.elapsed() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Command timed out after {timeout_secs}s"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to collect output: {e}"))?;
+        let exit_code = output.status.code().unwrap_or(-1);
+        let elapsed_ms = started.elapsed().as_millis();
+
+        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("--- stderr ---\n");
+            combined.push_str(&stderr);
+        }
+
+        let raw_tokens = estimate_tokens(&combined);
+        if raw_tokens <= inline_max_tokens {
+            return Ok(format!(
+                "exit_code: {exit_code} ({elapsed_ms}ms, {raw_tokens} tokens, inline)\n\n{combined}"
+            ));
+        }
+
+        let res = self.store.ingest(&combined, label, None)?;
+        Ok(format!(
+            "exit_code: {exit_code} ({elapsed_ms}ms) -> AUTO-PAGED\npage_id: {}\nraw_tokens: {} -> summary_tokens: {} ({:.2}% context saved)\nUse page_search or page_read with page_id={} for exact lines.\n\n{}",
+            res.page.id,
+            res.page.raw_tokens,
+            res.summary_tokens,
+            res.reduction_pct,
+            res.page.id,
+            res.page.summary
+        ))
+    }
+
+    fn handle_resources_list(&self) -> Value {
+        let resources: Vec<Value> = self
+            .store
+            .list_pages()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "uri": format!("ctxpage://pages/{}", p.id),
+                    "name": p.label,
+                    "description": format!("{} ({} tokens, {} lines)", p.format.as_str(), p.raw_tokens, p.line_count),
+                    "mimeType": "text/plain"
+                })
+            })
+            .collect();
+        json!({ "resources": resources })
+    }
+
+    fn handle_resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "Missing 'uri'".to_string()))?;
+        let page_id = uri
+            .strip_prefix("ctxpage://pages/")
+            .ok_or_else(|| (-32602, format!("Unsupported resource URI: {uri}")))?;
+        let meta = self
+            .store
+            .get_meta(page_id)
+            .ok_or_else(|| (-32002, format!("Page not found: {page_id}")))?;
+        Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": meta.summary
+            }]
+        }))
+    }
+}

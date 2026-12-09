@@ -1,0 +1,36 @@
+{
+  "read_only_safe_default": {
+    "mcpServers": {
+      "ctxpage": {
+        "command": "ctxpage-mcp",
+        "args": []
+      }
+    }
+  },
+  "with_auto_paged_shell_exec": {
+    "mcpServers": {
+      "ctxpage": {
+        "command": "ctxpage-mcp",
+        "args": ["--allow-exec"]
+      }
+    }
+  },
+  "custom_store_directory": {
+    "mcpServers": {
+      "ctxpage": {
+        "command": "ctxpage-mcp",
+        "args": ["--data-dir", "/path/to/project/.ctxpage", "--allow-exec"]
+      }
+    }
+  },
+  "streamable_http_transport": {
+    "mcpServers": {
+      "ctxpage": {
+        "url": "http://127.0.0.1:8787/mcp",
+        "headers": {
+          "Authorization": "Bearer YOUR_LOCAL_TOKEN"
+        }
+      }
+    }
+  }
+}
