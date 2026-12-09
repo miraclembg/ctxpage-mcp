@@ -161,6 +161,9 @@ pub fn redact_url_query(url: &str) -> String {
     re.replace_all(url, |caps: &regex::Captures<'_>| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let secret = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if secret.starts_with("[REDACTED:") {
+            return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
+        }
         format!("{prefix}[REDACTED:{}]", short_hash(secret))
     })
     .into_owned()

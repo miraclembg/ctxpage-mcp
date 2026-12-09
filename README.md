@@ -2,7 +2,7 @@
 
 Local MCP server and CLI in safe Rust for disk-backed paging, BM25+ search, pure-Rust binary inspection, secret redaction, and compaction checkpoints over large logs, JSON/JSONL, HAR traces, SQLite/Parquet/PDF files, HTML, diffs, and source files.
 
-Single 3.5 MB binary. No Node.js, no Python, no `unsafe` Rust (`#![forbid(unsafe_code)]`), and no API proxy intercepting provider keys. See [docs/SPEC.md](docs/SPEC.md) for the `1.x` storage and MCP stability contract.
+Single 3.6 MB binary. No Node.js, no Python, no `unsafe` Rust (`#![forbid(unsafe_code)]`), and no API proxy intercepting provider keys. See [docs/SPEC.md](docs/SPEC.md) for the `1.x` stability contract and [SECURITY.md](SECURITY.md) for the hardening model.
 
 ## What it does
 
@@ -31,7 +31,7 @@ Prebuilt binary (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, verifies `S
 curl -fsSL https://raw.githubusercontent.com/miraclembg/ctxpage-mcp/main/scripts/install-release.sh | sh
 ```
 
-Pin a specific release or target directory with `VERSION=v1.1.0` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases), and a Homebrew formula is included at [Formula/ctxpage-mcp.rb](Formula/ctxpage-mcp.rb).
+Pin a specific release or target directory with `VERSION=v1.1.1` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases), and a Homebrew formula is included at [Formula/ctxpage-mcp.rb](Formula/ctxpage-mcp.rb).
 
 Via `cargo-binstall` (prebuilt binary) or [crates.io](https://crates.io/crates/ctxpage-mcp) (Rust 1.85+):
 

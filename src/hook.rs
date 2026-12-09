@@ -39,11 +39,16 @@ pub fn process_hook_input(
 
     let raw_tokens = estimate_tokens(raw_input);
     if raw_tokens <= inline_max_tokens {
+        let output = if store.limits().redact_secrets {
+            crate::redact::redact_text(raw_input).text
+        } else {
+            raw_input.to_string()
+        };
         return Ok(HookOutcome {
             paged: false,
             page_id: None,
             raw_tokens,
-            output: raw_input.to_string(),
+            output,
         });
     }
 

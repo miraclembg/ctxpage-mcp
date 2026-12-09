@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.1 - 2026-12-09
+
+- **Binary inspector hardening (`src/inspect.rs`):**
+  - Fixed slice-index panic on truncated PDF `stream\r\nendobj` without `endstream`, negative `/N`/`/First` and offset overflow in `/ObjStm`, and `u32` addition overflow in `/ToUnicode` CMap `beginbfrange`.
+  - Added PDF `/Encrypt` detection, object/filter/ObjStm/CMap count caps, Parquet schema indent depth cap (32) and Thrift metadata list/varint bounds, and SQLite companion `-wal` file detection + `u32::try_from` rootpage validation + checked cell arithmetic.
+- **Streamable HTTP & JSON-RPC hardening (`src/http.rs`, `src/mcp.rs`):**
+  - Replaced unbounded `read_line` with bounded line reads (`8 KiB` request line, `16 KiB` single header) and switched `POST /mcp` body reads to incremental reads (preventing up-front allocation on forged `Content-Length`).
+  - Added request-smuggling guards (reject conflicting `Content-Length` with `400`, reject `Transfer-Encoding` with `501`), strict `Mcp-Session-Id` validation (`400`), strict IPv6/IPv4 `u16` port validation in `Origin`, JSON-RPC batch cap (`64` requests), and `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` headers.
+- **Store, hook, analyzer, & redaction hardening (`src/store.rs`, `src/checkpoint.rs`, `src/hook.rs`, `src/analyzer.rs`, `src/mcp.rs`, `src/redact.rs`):**
+  - Added bounded `.zlib` payload/index decompression (`decompress_zlib_bounded`), strict `page_id` validation on `manifest.json` load against path traversal, durable `sync_all` writes for `manifest.json` and checkpoints, Unix `0o700`/`0o600` store permissions, and UTF-8-safe `parse_duration_spec`.
+  - Enforced `max_tokens` clipping on single-line files in `page_read`, applied `--redact-secrets` to inline `page_exec` and raw-pipe `hook` outputs, made `redact_url_query` idempotent, and made HTML `javascript:`/`data:` link filtering case-insensitive.
+- **Adversarial fuzzing & security documentation:** Added deterministic mutation fuzz & hardening suite (`tests/fuzz_hardening.rs`) and expanded `SECURITY.md` and `docs/SPEC.md`.
+
 ## 1.1.0 - 2026-12-09
 
 - Expanded `ctxpage-mcp setup` and `doctor` from 7 to **20 AI agents and IDEs**: added Google Antigravity (`~/.gemini/config/mcp_config.json` + skill), Hermes Agent (`~/.hermes/config.yaml` YAML `mcp_servers` + skill), OpenClaw (`~/.openclaw/openclaw.json` `mcp.servers`), Claude Desktop, Zed (`context_servers`), Goose (`config.yaml` `extensions`), Kiro, Amazon Q Developer, Amp (`amp.mcpServers`), Factory Droid, Qwen Code, Cline, and Roo Code.

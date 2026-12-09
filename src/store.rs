@@ -281,8 +281,11 @@ impl PageStore {
 
     pub fn open_with_limits(root: impl AsRef<Path>, limits: StoreLimits) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join("pages"))
+        let pages_dir = root.join("pages");
+        fs::create_dir_all(&pages_dir)
             .map_err(|e| format!("Failed to create store directory {}: {e}", root.display()))?;
+        restrict_dir_permissions(&root);
+        restrict_dir_permissions(&pages_dir);
 
         let manifest = read_manifest(&root)?;
         let manifest_stamp = manifest_file_stamp(&root);
@@ -558,12 +561,12 @@ impl PageStore {
     }
 
     pub fn load_raw(&self, page_id: &str) -> Result<String, String> {
-        if !self.manifest.pages.contains_key(page_id) {
+        if !is_valid_page_id(page_id) || !self.manifest.pages.contains_key(page_id) {
             return Err(format!("Page not found: {page_id}"));
         }
         let data = fs::read(self.page_file(page_id))
             .map_err(|e| format!("Failed to read page {page_id}: {e}"))?;
-        let raw = decompress_zlib(&data)?;
+        let raw = decompress_zlib_bounded(&data, self.max_decompress_bytes())?;
         String::from_utf8(raw).map_err(|e| format!("Page {page_id} is not valid UTF-8: {e}"))
     }
 
@@ -669,7 +672,7 @@ impl PageStore {
         if idx_path.exists() {
             let compressed = fs::read(&idx_path)
                 .map_err(|e| format!("Failed to read page index {page_id}: {e}"))?;
-            let raw = decompress_zlib(&compressed)?;
+            let raw = decompress_zlib_bounded(&compressed, self.max_decompress_bytes())?;
             let parsed: PageIndex = serde_json::from_slice(&raw)
                 .map_err(|e| format!("Failed to parse page index {page_id}: {e}"))?;
             self.page_indices.insert(page_id.to_string(), parsed);
@@ -958,7 +961,8 @@ impl PageStore {
                     continue;
                 }
                 let line_no = s_line + offset;
-                let formatted = format!("{line_no}: {line}");
+                let (formatted, line_clipped) =
+                    clip_line_to_token_budget(&format!("{line_no}: {line}"), max_tokens);
                 let cost = estimate_tokens(&formatted) + 1;
                 if used_tokens + cost > max_tokens && !out.is_empty() {
                     trunc = true;
@@ -970,6 +974,10 @@ impl PageStore {
                 out.push(formatted);
                 used_tokens += cost;
                 last_kept = line_no;
+                if line_clipped {
+                    trunc = true;
+                    break;
+                }
             }
             if out.is_empty() {
                 (s_line, 0, false, out)
@@ -985,7 +993,10 @@ impl PageStore {
             let mut trunc = false;
 
             for line_no in (s_line..=total_lines).rev() {
-                let formatted = format!("{line_no}: {}", lines[line_no - 1]);
+                let (formatted, line_clipped) = clip_line_to_token_budget(
+                    &format!("{line_no}: {}", lines[line_no - 1]),
+                    max_tokens,
+                );
                 let cost = estimate_tokens(&formatted) + 1;
                 if used_tokens + cost > max_tokens && !rev_lines.is_empty() {
                     trunc = true;
@@ -994,6 +1005,10 @@ impl PageStore {
                 rev_lines.push(formatted);
                 used_tokens += cost;
                 first_kept = line_no;
+                if line_clipped {
+                    trunc = true;
+                    break;
+                }
             }
             rev_lines.reverse();
             (first_kept, total_lines, trunc, rev_lines)
@@ -1012,7 +1027,8 @@ impl PageStore {
 
             for (offset, &line) in lines[s_line - 1..e_line].iter().enumerate() {
                 let line_no = s_line + offset;
-                let formatted = format!("{line_no}: {line}");
+                let (formatted, line_clipped) =
+                    clip_line_to_token_budget(&format!("{line_no}: {line}"), max_tokens);
                 let cost = estimate_tokens(&formatted) + 1;
                 if used_tokens + cost > max_tokens && !out.is_empty() {
                     trunc = true;
@@ -1021,6 +1037,10 @@ impl PageStore {
                 out.push(formatted);
                 used_tokens += cost;
                 end_kept = line_no;
+                if line_clipped {
+                    trunc = true;
+                    break;
+                }
             }
             (s_line, end_kept, trunc, out)
         };
@@ -1268,9 +1288,10 @@ impl PageStore {
                 broken_ids.push(id.clone());
                 continue;
             }
+            let max_dec = self.max_decompress_bytes();
             let raw_text = match fs::read(&payload_path)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| decompress_zlib(&bytes))
+                .and_then(|bytes| decompress_zlib_bounded(&bytes, max_dec))
                 .and_then(|raw| String::from_utf8(raw).map_err(|e| e.to_string()))
             {
                 Ok(text) => {
@@ -1293,7 +1314,7 @@ impl PageStore {
             let idx_ok = idx_path.exists()
                 && fs::read(&idx_path)
                     .ok()
-                    .and_then(|c| decompress_zlib(&c).ok())
+                    .and_then(|c| decompress_zlib_bounded(&c, max_dec).ok())
                     .and_then(|raw| serde_json::from_slice::<PageIndex>(&raw).ok())
                     .is_some();
             if !idx_ok {
@@ -1360,11 +1381,22 @@ impl PageStore {
         Ok(report)
     }
 
+    fn max_decompress_bytes(&self) -> usize {
+        self.limits
+            .max_ingest_bytes
+            .max(DEFAULT_MAX_INGEST_BYTES)
+            .saturating_mul(2)
+            .min(256 * 1024 * 1024)
+    }
+
     fn page_index_file(&self, id: &str) -> PathBuf {
         self.root.join("pages").join(format!("{id}.idx.zlib"))
     }
 
     fn remove_page_files(&self, id: &str) {
+        if !is_valid_page_id(id) {
+            return;
+        }
         let data_path = self.page_file(id);
         if data_path.exists() {
             let _ = fs::remove_file(data_path);
@@ -1386,10 +1418,18 @@ impl PageStore {
         self.manifest.schema_version = SCHEMA_VERSION;
         let json = serde_json::to_vec_pretty(&self.manifest)
             .map_err(|e| format!("Failed to serialize manifest: {e}"))?;
-        atomic_write(&self.root.join("manifest.json"), &json)?;
+        atomic_write_durable(&self.root.join("manifest.json"), &json)?;
         self.manifest_stamp = manifest_file_stamp(&self.root);
         Ok(())
     }
+}
+
+pub(crate) fn is_valid_page_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn normalize_tags(raw: &[String]) -> Vec<String> {
@@ -1412,12 +1452,17 @@ fn normalize_tags(raw: &[String]) -> Vec<String> {
 /// Parse human duration strings like `7d`, `24h`, `30m`, `45s`, `2w`.
 pub fn parse_duration_spec(spec: &str) -> Result<Duration, String> {
     let trimmed = spec.trim();
-    if trimmed.len() < 2 {
+    let Some((split_idx, _)) = trimmed.char_indices().next_back() else {
+        return Err(format!(
+            "Invalid duration '{spec}'. Expected <number><unit> (e.g. 7d, 24h, 30m, 45s)"
+        ));
+    };
+    if split_idx == 0 {
         return Err(format!(
             "Invalid duration '{spec}'. Expected <number><unit> (e.g. 7d, 24h, 30m, 45s)"
         ));
     }
-    let (num_part, unit_part) = trimmed.split_at(trimmed.len() - 1);
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
     let value: u64 = num_part.parse().map_err(|_| {
         format!("Invalid duration '{spec}'. Expected a non-negative integer followed by s/m/h/d/w")
     })?;
@@ -1503,12 +1548,22 @@ fn read_manifest(root: &Path) -> Result<StoreManifest, String> {
         if data.trim().is_empty() {
             return Ok(StoreManifest::default());
         }
-        serde_json::from_str(&data).map_err(|e| {
+        let manifest: StoreManifest = serde_json::from_str(&data).map_err(|e| {
             format!(
                 "Corrupt manifest {}: {e} (refusing to overwrite existing store metadata)",
                 manifest_path.display()
             )
-        })
+        })?;
+        for (key, meta) in &manifest.pages {
+            if !is_valid_page_id(key) || !is_valid_page_id(&meta.id) || key != &meta.id {
+                return Err(format!(
+                    "Invalid page_id '{}' in manifest {} (possible tampering or path traversal)",
+                    key,
+                    manifest_path.display()
+                ));
+            }
+        }
+        Ok(manifest)
     } else {
         Ok(StoreManifest::default())
     }
@@ -1542,16 +1597,54 @@ fn compress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Compression finish error: {e}"))
 }
 
-fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = ZlibDecoder::new(data);
+fn decompress_zlib_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut decoder = ZlibDecoder::new(data).take(limit);
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
         .map_err(|e| format!("Decompression error: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "Decompressed payload exceeds safety limit of {max_bytes} bytes"
+        ));
+    }
     Ok(out)
 }
 
+pub(crate) fn restrict_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn restrict_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_inner(path, bytes, false)
+}
+
+pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_inner(path, bytes, true)
+}
+
+fn atomic_write_inner(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let base_name = path
@@ -1560,7 +1653,17 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("ctxpage");
     let tmp = path.with_file_name(format!(".{base_name}.{pid}.{seq}.tmp"));
 
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        restrict_file_permissions(&tmp);
+        f.write_all(bytes)?;
+        if sync {
+            f.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Write failed for {}: {err}", tmp.display()));
     }
@@ -1579,6 +1682,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             }
         }
     }
+}
+
+fn clip_line_to_token_budget(line: &str, max_tokens: usize) -> (String, bool) {
+    if estimate_tokens(line) <= max_tokens {
+        return (line.to_string(), false);
+    }
+    // Conservative char budget (~3.5 chars/token, leaving room for truncation notice).
+    let max_chars = max_tokens.saturating_mul(3).max(64);
+    let clipped: String = line.chars().take(max_chars).collect();
+    (
+        format!("{clipped}... [line truncated at ~{max_tokens} token cap]"),
+        true,
+    )
 }
 
 fn format_numbered_lines(lines: &[&str], start_line: usize, max_chars_per_line: usize) -> String {
@@ -1604,12 +1720,16 @@ fn cap_to_tokens(text: &str, max_tokens: usize) -> (String, bool, usize) {
     let mut out = Vec::new();
     let mut used = 0usize;
     for line in text.lines() {
-        let cost = estimate_tokens(line) + 1;
+        let (clipped, was_clipped) = clip_line_to_token_budget(line, max_tokens);
+        let cost = estimate_tokens(&clipped) + 1;
         if used + cost > max_tokens && !out.is_empty() {
             break;
         }
-        out.push(line);
+        out.push(clipped);
         used += cost;
+        if was_clipped {
+            break;
+        }
     }
     let joined = format!(
         "{}\n... [truncated at ~{max_tokens} token cap]",

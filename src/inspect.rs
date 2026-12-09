@@ -165,8 +165,24 @@ fn inspect_sqlite(file: &mut File, file_len: u64, path: &Path) -> Result<String,
     let schema_rows =
         read_table_btree_records(file, 1, page_size, usable_size, encoding_code, 500, 256)?;
 
+    let wal_note = {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+        std::fs::metadata(&wal_path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 32)
+            .map(|m| {
+                format!(
+                    ", wal_bytes={} (uncheckpointed WAL present; showing main database file)",
+                    m.len()
+                )
+            })
+            .unwrap_or_default()
+    };
+
     let mut out = format!(
-        "SQLite 3 database (file_bytes={file_len}, pages={total_pages}, page_size={page_size}, encoding={encoding_name}, sqlite_version={ver_str}, user_version={user_version})\n"
+        "SQLite 3 database (file_bytes={file_len}, pages={total_pages}, page_size={page_size}, encoding={encoding_name}, sqlite_version={ver_str}, user_version={user_version}{wal_note})\n"
     );
 
     if schema_rows.is_empty() {
@@ -184,30 +200,27 @@ fn inspect_sqlite(file: &mut File, file_len: u64, path: &Path) -> Result<String,
         let rootpage = row.get(3).and_then(SqliteValue::as_int).unwrap_or(0);
         let sql = row.get(4).and_then(SqliteValue::as_text).unwrap_or("");
 
-        if obj_type == "table" && rootpage > 0 {
+        if obj_type == "table"
+            && let Ok(rp) = u32::try_from(rootpage)
+            && rp > 0
+        {
             let (row_count, exact) =
-                count_table_rows(file, rootpage as u32, page_size, 512).unwrap_or((0, false));
+                count_table_rows(file, rp, page_size, 512).unwrap_or((0, false));
             let count_str = if exact {
                 format!("{row_count}")
             } else {
                 format!(">={row_count}")
             };
             out.push_str(&format!(
-                "\n## table {name} (rows={count_str}, rootpage={rootpage})\n"
+                "\n## table {name} (rows={count_str}, rootpage={rp})\n"
             ));
             if !sql.is_empty() {
                 out.push_str(sql.trim());
                 out.push_str(";\n");
             }
-            if let Ok(samples) = read_table_btree_records(
-                file,
-                rootpage as u32,
-                page_size,
-                usable_size,
-                encoding_code,
-                3,
-                64,
-            ) && !samples.is_empty()
+            if let Ok(samples) =
+                read_table_btree_records(file, rp, page_size, usable_size, encoding_code, 3, 64)
+                && !samples.is_empty()
             {
                 out.push_str(&format!("Sample rows ({}):\n", samples.len()));
                 for (i, (rowid, sample)) in samples.iter().enumerate() {
@@ -353,7 +366,9 @@ fn read_sqlite_cell_payload(
     payload_size_u64: u64,
     layout: &SqlitePageLayout,
 ) -> Option<Vec<u8>> {
-    let payload_size = (payload_size_u64 as usize).min(2 * 1024 * 1024);
+    let payload_size = usize::try_from(payload_size_u64)
+        .unwrap_or(usize::MAX)
+        .min(2 * 1024 * 1024);
     let local_len = if payload_size <= layout.max_local {
         payload_size
     } else {
@@ -454,7 +469,9 @@ fn read_table_btree_records(
                     if records.len() >= max_records {
                         break;
                     }
-                    let p_off = ptr_base + i * 2;
+                    let Some(p_off) = i.checked_mul(2).and_then(|o| ptr_base.checked_add(o)) else {
+                        break;
+                    };
                     if p_off + 2 > page.len() {
                         break;
                     }
@@ -462,11 +479,17 @@ fn read_table_btree_records(
                     let Some((payload_size_u64, v1)) = read_sqlite_varint(&page, pos) else {
                         continue;
                     };
-                    pos += v1;
+                    let Some(next_pos) = pos.checked_add(v1) else {
+                        continue;
+                    };
+                    pos = next_pos;
                     let Some((rowid_u64, v2)) = read_sqlite_varint(&page, pos) else {
                         continue;
                     };
-                    pos += v2;
+                    let Some(next_pos) = pos.checked_add(v2) else {
+                        continue;
+                    };
+                    pos = next_pos;
 
                     if let Some(payload) =
                         read_sqlite_cell_payload(file, &page, pos, payload_size_u64, &tbl_layout)
@@ -483,7 +506,9 @@ fn read_table_btree_records(
                     if records.len() >= max_records {
                         break;
                     }
-                    let p_off = ptr_base + i * 2;
+                    let Some(p_off) = i.checked_mul(2).and_then(|o| ptr_base.checked_add(o)) else {
+                        break;
+                    };
                     if p_off + 2 > page.len() {
                         break;
                     }
@@ -491,7 +516,10 @@ fn read_table_btree_records(
                     let Some((payload_size_u64, v1)) = read_sqlite_varint(&page, pos) else {
                         continue;
                     };
-                    pos += v1;
+                    let Some(next_pos) = pos.checked_add(v1) else {
+                        continue;
+                    };
+                    pos = next_pos;
 
                     if let Some(payload) =
                         read_sqlite_cell_payload(file, &page, pos, payload_size_u64, &idx_layout)
@@ -516,12 +544,16 @@ fn read_table_btree_records(
                 }
                 let ptr_base = hdr_off + 12;
                 for i in (0..cell_count).rev() {
-                    let p_off = ptr_base + i * 2;
+                    let Some(p_off) = i.checked_mul(2).and_then(|o| ptr_base.checked_add(o)) else {
+                        break;
+                    };
                     if p_off + 2 > page.len() {
                         break;
                     }
                     let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
-                    if cell_off + 4 <= page.len() {
+                    if let Some(end4) = cell_off.checked_add(4)
+                        && end4 <= page.len()
+                    {
                         let left_child = u32::from_be_bytes([
                             page[cell_off],
                             page[cell_off + 1],
@@ -538,16 +570,24 @@ fn read_table_btree_records(
                         if records.len() >= max_records {
                             break;
                         }
-                        let p_off = ptr_base + i * 2;
+                        let Some(p_off) = i.checked_mul(2).and_then(|o| ptr_base.checked_add(o))
+                        else {
+                            break;
+                        };
                         if p_off + 2 > page.len() {
                             break;
                         }
                         let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
-                        let mut pos = cell_off + 4;
+                        let Some(mut pos) = cell_off.checked_add(4) else {
+                            continue;
+                        };
                         let Some((payload_size_u64, v1)) = read_sqlite_varint(&page, pos) else {
                             continue;
                         };
-                        pos += v1;
+                        let Some(next_pos) = pos.checked_add(v1) else {
+                            continue;
+                        };
+                        pos = next_pos;
                         if let Some(payload) = read_sqlite_cell_payload(
                             file,
                             &page,
@@ -571,7 +611,8 @@ fn read_table_btree_records(
 fn read_sqlite_varint(buf: &[u8], start: usize) -> Option<(u64, usize)> {
     let mut val: u64 = 0;
     for i in 0..9 {
-        let b = *buf.get(start + i)?;
+        let idx = start.checked_add(i)?;
+        let b = *buf.get(idx)?;
         if i == 8 {
             val = (val << 8) | (b as u64);
             return Some((val, 9));
@@ -586,16 +627,19 @@ fn read_sqlite_varint(buf: &[u8], start: usize) -> Option<(u64, usize)> {
 
 fn parse_sqlite_record(payload: &[u8], encoding_code: u32) -> Option<Vec<SqliteValue>> {
     let (hdr_len_u64, mut hdr_pos) = read_sqlite_varint(payload, 0)?;
-    let hdr_len = hdr_len_u64 as usize;
+    let hdr_len = usize::try_from(hdr_len_u64).ok()?;
     if hdr_len > payload.len() || hdr_len < hdr_pos {
         return None;
     }
 
     let mut serial_types = Vec::new();
     while hdr_pos < hdr_len {
+        if serial_types.len() >= 2_048 {
+            return None;
+        }
         let (st, n) = read_sqlite_varint(payload, hdr_pos)?;
         serial_types.push(st);
-        hdr_pos += n;
+        hdr_pos = hdr_pos.checked_add(n)?;
     }
 
     let mut val_pos = hdr_len;
@@ -725,8 +769,11 @@ impl<'a> ThriftReader<'a> {
     fn read_varint(&mut self) -> Result<u64, String> {
         let mut result: u64 = 0;
         let mut shift = 0u32;
-        for _ in 0..10 {
+        for step in 0..10 {
             let b = self.read_u8()?;
+            if step == 9 && b > 1 {
+                return Err("Thrift varint overflow in Parquet footer".to_string());
+            }
             result |= ((b & 0x7f) as u64) << shift;
             if (b & 0x80) == 0 {
                 return Ok(result);
@@ -746,7 +793,8 @@ impl<'a> ThriftReader<'a> {
     }
 
     fn read_binary(&mut self) -> Result<&'a [u8], String> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| "Thrift binary length overflow".to_string())?;
         let end = self
             .pos
             .checked_add(len)
@@ -1049,7 +1097,7 @@ fn inspect_parquet(
     out.push_str(&format!("\n## Schema ({} elements)\n", meta.schema.len()));
     let mut remaining_children: Vec<i32> = Vec::new();
     for elem in &meta.schema {
-        let depth = remaining_children.len();
+        let depth = remaining_children.len().min(32);
         let indent = "  ".repeat(depth);
         let rep = elem
             .repetition_type
@@ -1189,6 +1237,11 @@ fn inspect_parquet(
     Ok(out)
 }
 
+const MAX_PARQUET_SCHEMA_ELEMS: usize = 8_192;
+const MAX_PARQUET_ROW_GROUPS: usize = 4_096;
+const MAX_PARQUET_COLUMNS: usize = 8_192;
+const MAX_PARQUET_KV: usize = 4_096;
+
 fn parse_parquet_file_meta(r: &mut ThriftReader<'_>) -> Result<ParquetFileMeta, String> {
     let mut meta = ParquetFileMeta::default();
     let mut last_id = 0i16;
@@ -1197,6 +1250,11 @@ fn parse_parquet_file_meta(r: &mut ThriftReader<'_>) -> Result<ParquetFileMeta, 
             (1, 5) => meta.version = r.read_zigzag_i32()?,
             (2, 9) => {
                 let (len, _) = r.read_list_header()?;
+                if len > MAX_PARQUET_SCHEMA_ELEMS {
+                    return Err(format!(
+                        "Parquet schema element count {len} exceeds safety limit ({MAX_PARQUET_SCHEMA_ELEMS})"
+                    ));
+                }
                 for _ in 0..len {
                     meta.schema.push(parse_parquet_schema_element(r)?);
                 }
@@ -1204,12 +1262,22 @@ fn parse_parquet_file_meta(r: &mut ThriftReader<'_>) -> Result<ParquetFileMeta, 
             (3, 6) => meta.num_rows = r.read_zigzag_i64()?,
             (4, 9) => {
                 let (len, _) = r.read_list_header()?;
+                if len > MAX_PARQUET_ROW_GROUPS {
+                    return Err(format!(
+                        "Parquet row group count {len} exceeds safety limit ({MAX_PARQUET_ROW_GROUPS})"
+                    ));
+                }
                 for _ in 0..len {
                     meta.row_groups.push(parse_parquet_row_group(r)?);
                 }
             }
             (5, 9) => {
                 let (len, _) = r.read_list_header()?;
+                if len > MAX_PARQUET_KV {
+                    return Err(format!(
+                        "Parquet key_value_metadata count {len} exceeds safety limit ({MAX_PARQUET_KV})"
+                    ));
+                }
                 for _ in 0..len {
                     meta.key_value_metadata.push(parse_parquet_kv(r)?);
                 }
@@ -1278,6 +1346,11 @@ fn parse_parquet_row_group(r: &mut ThriftReader<'_>) -> Result<ParquetRowGroup, 
         match (fid, ftype) {
             (1, 9) => {
                 let (len, _) = r.read_list_header()?;
+                if len > MAX_PARQUET_COLUMNS {
+                    return Err(format!(
+                        "Parquet column count {len} exceeds safety limit ({MAX_PARQUET_COLUMNS})"
+                    ));
+                }
                 for _ in 0..len {
                     rg.columns.push(parse_parquet_column_chunk(r)?);
                 }
@@ -1505,9 +1578,15 @@ fn inspect_pdf(
         }
     }
 
+    let encrypted = find_bytes(&raw, b"/Encrypt").is_some();
     let page_count = page_entries.len().max(page_texts.len());
     let mut out =
         format!("PDF document (version={version}, file_bytes={file_len}, pages={page_count})\n");
+    if encrypted {
+        out.push_str(
+            "Encrypted: yes (encrypted PDF streams cannot be extracted without decryption)\n",
+        );
+    }
     if let Some(t) = title {
         out.push_str(&format!("Title: {t}\n"));
     }
@@ -1525,7 +1604,11 @@ fn inspect_pdf(
     }
 
     if page_texts.is_empty() || page_texts.iter().all(|t| t.trim().is_empty()) {
-        out.push_str("\n(No extractable text streams found; PDF may contain scanned images or encrypted content.)\n");
+        if encrypted {
+            out.push_str("\n(PDF is encrypted; text streams cannot be extracted.)\n");
+        } else {
+            out.push_str("\n(No extractable text streams found; PDF may contain scanned images or unsupported encodings.)\n");
+        }
     } else {
         for (idx, text) in page_texts.iter().enumerate() {
             let trimmed = text.trim();
@@ -1671,12 +1754,17 @@ fn find_pdf_stream_keyword(slice: &[u8]) -> Option<usize> {
     None
 }
 
+const MAX_PDF_OBJECTS: usize = 32_768;
+const MAX_PDF_FILTERS: usize = 8;
+const MAX_PDF_OBJSTM_PAIRS: usize = 16_384;
+const MAX_PDF_CMAP_ENTRIES: usize = 65_536;
+
 fn parse_pdf_objects(raw: &[u8], max_decompressed_total: usize) -> HashMap<u32, PdfObject> {
     let mut out = HashMap::new();
     let mut pos = 0usize;
     let mut decompressed_budget = max_decompressed_total;
 
-    while pos < raw.len() {
+    while pos < raw.len() && out.len() < MAX_PDF_OBJECTS {
         let Some((obj_id, body_start)) = find_next_pdf_obj(raw, pos) else {
             break;
         };
@@ -1696,13 +1784,15 @@ fn parse_pdf_objects(raw: &[u8], max_decompressed_total: usize) -> HashMap<u32, 
             } else if tail.get(s_start) == Some(&b'\n') || tail.get(s_start) == Some(&b'\r') {
                 s_start += 1;
             }
+            s_start = s_start.min(tail.len());
             let s_end = find_bytes(&tail[s_start..], b"endstream")
                 .map(|r| s_start + r)
-                .unwrap_or(first_endobj);
-            let after_endstream = (s_end + 9).min(tail.len());
+                .unwrap_or_else(|| first_endobj.max(s_start));
+            let after_endstream = s_end.saturating_add(9).min(tail.len());
             let endobj_abs = find_bytes(&tail[after_endstream..], b"endobj")
                 .map(|r| body_start + after_endstream + r + 6)
-                .unwrap_or(body_start + first_endobj + 6);
+                .unwrap_or(body_start + first_endobj.max(s_start) + 6)
+                .min(raw.len());
 
             let mut raw_stream = &tail[s_start..s_end];
             while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
@@ -1714,9 +1804,16 @@ fn parse_pdf_objects(raw: &[u8], max_decompressed_total: usize) -> HashMap<u32, 
             (dict_str, decoded, endobj_abs)
         } else {
             let dict_str = String::from_utf8_lossy(&tail[..first_endobj]).into_owned();
-            (dict_str, None, body_start + first_endobj + 6)
+            (
+                dict_str,
+                None,
+                (body_start + first_endobj + 6).min(raw.len()),
+            )
         };
 
+        if advance_to <= pos {
+            break;
+        }
         pos = advance_to;
         out.insert(
             obj_id,
@@ -1756,7 +1853,7 @@ fn extract_pdf_filters(dict: &str) -> Vec<&str> {
     let mut filters = Vec::new();
     let bytes = slice.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && filters.len() < MAX_PDF_FILTERS {
         if bytes[i] == b'/' {
             let start = i + 1;
             let mut end = start;
@@ -1786,6 +1883,9 @@ fn decode_pdf_stream_filters(
         }
         *decompressed_budget = decompressed_budget.saturating_sub(raw_stream.len());
         return Some(raw_stream.to_vec());
+    }
+    if *decompressed_budget == 0 || raw_stream.len() > (*decompressed_budget).saturating_mul(2) {
+        return None;
     }
 
     let mut cur = raw_stream.to_vec();
@@ -1868,7 +1968,7 @@ fn decode_pdf_ascii85(data: &[u8], budget: usize) -> Option<Vec<u8>> {
             break;
         }
         if b == b'z' && count == 0 {
-            if out.len() + 4 > budget {
+            if out.len().saturating_add(4) > budget {
                 return None;
             }
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -1884,7 +1984,7 @@ fn decode_pdf_ascii85(data: &[u8], budget: usize) -> Option<Vec<u8>> {
             for g in group {
                 val = val * 85 + g as u64;
             }
-            if val > u32::MAX as u64 || out.len() + 4 > budget {
+            if val > u32::MAX as u64 || out.len().saturating_add(4) > budget {
                 return None;
             }
             out.extend_from_slice(&(val as u32).to_be_bytes());
@@ -1905,7 +2005,7 @@ fn decode_pdf_ascii85(data: &[u8], budget: usize) -> Option<Vec<u8>> {
         }
         let bytes = (val as u32).to_be_bytes();
         let emit = count - 1;
-        if out.len() + emit > budget {
+        if out.len().saturating_add(emit) > budget {
             return None;
         }
         out.extend_from_slice(&bytes[..emit]);
@@ -1950,23 +2050,36 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn expand_pdf_objstm(dict: &str, stream: &[u8]) -> Vec<(u32, String)> {
-    let n = extract_pdf_dict_int(dict, "/N").unwrap_or(0) as usize;
-    let first = extract_pdf_dict_int(dict, "/First").unwrap_or(0) as usize;
+    let Some(n) = extract_pdf_dict_int(dict, "/N").and_then(|v| usize::try_from(v).ok()) else {
+        return Vec::new();
+    };
+    let Some(first) = extract_pdf_dict_int(dict, "/First").and_then(|v| usize::try_from(v).ok())
+    else {
+        return Vec::new();
+    };
     if n == 0 || first == 0 || first > stream.len() {
         return Vec::new();
     }
     let header_str = String::from_utf8_lossy(&stream[..first]);
     let nums: Vec<usize> = header_str
         .split_whitespace()
+        .take(MAX_PDF_OBJSTM_PAIRS.saturating_mul(2))
         .filter_map(|t| t.parse::<usize>().ok())
         .collect();
-    let pairs = (nums.len() / 2).min(n);
+    let pairs = (nums.len() / 2).min(n).min(MAX_PDF_OBJSTM_PAIRS);
     let mut out = Vec::with_capacity(pairs);
     for i in 0..pairs {
-        let obj_id = nums[i * 2] as u32;
-        let off = first + nums[i * 2 + 1];
+        let Ok(obj_id) = u32::try_from(nums[i * 2]) else {
+            continue;
+        };
+        let Some(off) = first.checked_add(nums[i * 2 + 1]) else {
+            continue;
+        };
         let next_off = if i + 1 < pairs {
-            first + nums[(i + 1) * 2 + 1]
+            match first.checked_add(nums[(i + 1) * 2 + 1]) {
+                Some(v) => v,
+                None => continue,
+            }
         } else {
             stream.len()
         };
@@ -2062,6 +2175,9 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
     let text = String::from_utf8_lossy(data);
     let mut mode = 0u8; // 1 = bfchar, 2 = bfrange
     for line in text.lines() {
+        if cmap.len() >= MAX_PDF_CMAP_ENTRIES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.ends_with("beginbfchar") {
             mode = 1;
@@ -2095,7 +2211,15 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
                 if trimmed.contains('[') && hexes.len() >= 3 {
                     // Array form: <start> <end> [<u1> <u2> ...]
                     for (offset, dst_hex) in hexes[2..].iter().enumerate() {
-                        let code = start + offset as u32;
+                        if cmap.len() >= MAX_PDF_CMAP_ENTRIES {
+                            break;
+                        }
+                        let Some(off_u32) = u32::try_from(offset).ok() else {
+                            break;
+                        };
+                        let Some(code) = start.checked_add(off_u32) else {
+                            break;
+                        };
                         if code > end {
                             break;
                         }
@@ -2106,8 +2230,14 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
                     }
                 } else if let Some(dst_start) = hexes.get(2).and_then(|h| hex_to_u32(h)) {
                     for offset in 0..=(end - start) {
-                        if let Some(ch) = char::from_u32(dst_start + offset) {
-                            cmap.insert(start + offset, ch.to_string());
+                        if cmap.len() >= MAX_PDF_CMAP_ENTRIES {
+                            break;
+                        }
+                        if let (Some(src_code), Some(dst_code)) =
+                            (start.checked_add(offset), dst_start.checked_add(offset))
+                            && let Some(ch) = char::from_u32(dst_code)
+                        {
+                            cmap.insert(src_code, ch.to_string());
                         }
                     }
                 }

@@ -93,12 +93,23 @@ impl McpServer {
             }
         };
 
+        const MAX_JSONRPC_BATCH: usize = 64;
         if let Some(batch) = parsed.as_array() {
             if batch.is_empty() {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": null,
                     "error": { "code": -32600, "message": "Invalid Request: empty JSON-RPC batch" }
+                }));
+            }
+            if batch.len() > MAX_JSONRPC_BATCH {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("Invalid Request: JSON-RPC batch size {} exceeds limit of {MAX_JSONRPC_BATCH}", batch.len())
+                    }
                 }));
             }
             let mut replies = Vec::new();
@@ -745,6 +756,10 @@ impl McpServer {
                 cut -= 1;
             }
             combined.truncate(cut);
+        }
+
+        if self.store.limits().redact_secrets {
+            combined = crate::redact::redact_text(&combined).text;
         }
 
         let raw_tokens = estimate_tokens(&combined);

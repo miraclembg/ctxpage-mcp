@@ -1054,7 +1054,11 @@ pub fn html_to_markdown(html: &str) -> String {
             let href = caps[1].trim();
             let inner = tag_re.replace_all(&caps[2], "");
             let text = decode_html_entities(inner.trim());
-            if text.is_empty() || href.starts_with("javascript:") {
+            let href_lower = href.to_ascii_lowercase();
+            if text.is_empty()
+                || href_lower.starts_with("javascript:")
+                || href_lower.starts_with("data:")
+            {
                 text
             } else {
                 format!("[{text}]({href})")

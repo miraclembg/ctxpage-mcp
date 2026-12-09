@@ -1,4 +1,4 @@
-use crate::store::{ManifestLock, atomic_write};
+use crate::store::{ManifestLock, atomic_write_durable, restrict_dir_permissions};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,6 +117,7 @@ pub fn save_checkpoint(
     let dir = checkpoints_dir(root);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create checkpoints dir {}: {e}", dir.display()))?;
+    restrict_dir_permissions(&dir);
 
     let session = sanitize_session_name(&update.session);
     let path = checkpoint_file(root, &session);
@@ -150,7 +151,7 @@ pub fn save_checkpoint(
 
     let bytes = serde_json::to_vec_pretty(&cp)
         .map_err(|e| format!("Failed to serialize checkpoint: {e}"))?;
-    atomic_write(&path, &bytes)?;
+    atomic_write_durable(&path, &bytes)?;
     Ok(cp)
 }
 

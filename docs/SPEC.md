@@ -41,4 +41,5 @@ This document defines the stable on-disk layout, MCP interface contract, and sec
 - `#![forbid(unsafe_code)]` enforced at both crate and `Cargo.toml` level; zero native C/C++ bindings.
 - Zero outbound network calls and zero telemetry.
 - `page_exec` is disabled unless `--allow-exec` is explicitly passed.
-- Optional deterministic secret redaction (`--redact-secrets`, `CTXPAGE_REDACT_SECRETS=1`, or per-call `redact: true`) masks PEM private keys, AWS/GitHub/API keys, JWTs, Bearer/Cookie headers, DB URL passwords, and sensitive query parameters with `[REDACTED:<KIND>:<6hex>]` before persisting to disk or returning slices. HAR summaries always mask sensitive URL query parameters.
+- Optional deterministic secret redaction (`--redact-secrets`, `CTXPAGE_REDACT_SECRETS=1`, or per-call `redact: true`) masks PEM private keys, AWS/GitHub/API keys, JWTs, Bearer/Cookie headers, DB URL passwords, and sensitive query parameters with `[REDACTED:<KIND>:<6hex>]` before persisting to disk, returning slices, or returning inline `page_exec` output. HAR summaries always mask sensitive URL query parameters.
+- Store files use Unix `0o700`/`0o600` permissions, durable `sync_all` atomic renames for `manifest.json` and checkpoints, strict `page_id` validation, and bounded decompression. See [SECURITY.md](../SECURITY.md) for the complete hardening model and non-goals.
