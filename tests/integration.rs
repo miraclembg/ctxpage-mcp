@@ -1,11 +1,14 @@
 use ctxpage_mcp::analyzer::{detect_format, estimate_tokens, html_to_markdown, query_json_path};
 use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
+use ctxpage_mcp::hook::process_hook_input;
 use ctxpage_mcp::http::handle_connection;
-use ctxpage_mcp::index::Bm25Index;
+use ctxpage_mcp::index::{Bm25Index, tokenize_terms};
 use ctxpage_mcp::mcp::McpServer;
 use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
-use ctxpage_mcp::store::{GcOptions, PageStore, parse_duration_spec};
+use ctxpage_mcp::store::{GcOptions, PageStore, ReadOptions, StoreLimits, parse_duration_spec};
 use ctxpage_mcp::types::FormatKind;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -130,6 +133,7 @@ fn test_setup_and_doctor_across_all_agents() {
         binary_path: "/usr/local/bin/ctxpage-mcp".to_string(),
         agents: AgentKind::all().to_vec(),
         allow_exec: false,
+        with_hooks: true,
         dry_run: false,
         remove: false,
         no_backup: false,
@@ -138,6 +142,7 @@ fn test_setup_and_doctor_across_all_agents() {
     let reports = run_setup(&opts).unwrap();
     assert_eq!(reports.len(), 5);
     assert!(fake_home.join(".claude.json").exists());
+    assert!(fake_home.join(".claude/settings.json").exists());
     assert!(fake_home.join(".cursor/mcp.json").exists());
     assert!(fake_home.join(".gemini/settings.json").exists());
     assert!(fake_home.join(".codex/config.toml").exists());
@@ -147,6 +152,9 @@ fn test_setup_and_doctor_across_all_agents() {
             .join(".claude/skills/ctxpage-mcp/SKILL.md")
             .exists()
     );
+    let claude_settings = std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
+    assert!(claude_settings.contains("PostToolUse"));
+    assert!(claude_settings.contains("ctxpage-mcp hook"));
 
     let checks = run_doctor(&fake_home, &data_dir, "/usr/local/bin/ctxpage-mcp");
     assert!(checks.iter().all(|c| c.ok));
@@ -159,6 +167,9 @@ fn test_setup_and_doctor_across_all_agents() {
     run_setup(&remove_opts).unwrap();
     let codex_cfg = std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap();
     assert!(!codex_cfg.contains("mcp_servers.ctxpage"));
+    let claude_settings_after =
+        std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
+    assert!(!claude_settings_after.contains("ctxpage-mcp hook"));
 
     let _ = std::fs::remove_dir_all(&fake_home);
 }
@@ -273,7 +284,7 @@ fn test_mcp_jsonrpc_full_lifecycle() {
         "params": {
             "name": "page_exec",
             "arguments": {
-                "command": "printf 'hello world\\n'",
+                "command": "echo hello world",
                 "inline_max_tokens": 100
             }
         }
@@ -817,4 +828,273 @@ fn test_audit_regressions_exec_large_output_refresh_and_analyzers() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&corrupt_dir);
+}
+
+#[test]
+fn test_v04_camelcase_tokenizer_and_search() {
+    let tokens = tokenize_terms("HTTPServerError NullPointerException getUserById");
+    assert!(tokens.contains(&"httpservererror".to_string()));
+    assert!(tokens.contains(&"http".to_string()));
+    assert!(tokens.contains(&"server".to_string()));
+    assert!(tokens.contains(&"error".to_string()));
+    assert!(tokens.contains(&"nullpointerexception".to_string()));
+    assert!(tokens.contains(&"pointer".to_string()));
+    assert!(tokens.contains(&"exception".to_string()));
+    assert!(tokens.contains(&"user".to_string()));
+
+    let dir = temp_store_dir("camelcase-bm25");
+    let mut store = PageStore::open(&dir).unwrap();
+    let mut java_log = String::new();
+    for i in 0..100 {
+        java_log.push_str(&format!("2026-12-08T10:00:00Z INFO WorkerLoop step={i}\n"));
+    }
+    java_log.push_str(
+        "2026-12-08T10:00:05Z ERROR java.lang.NullPointerException in OrderPaymentGateway.chargeCard\n",
+    );
+
+    let ing = store.ingest(&java_log, "service.log", Some("log")).unwrap();
+    let hits = store
+        .search(
+            "pointer exception payment gateway",
+            Some(&ing.page.id),
+            "bm25",
+            3,
+            0,
+        )
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].snippet.contains("NullPointerException"));
+    assert!(hits[0].snippet.contains("OrderPaymentGateway"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v04_gzip_ingest_max_limit_and_auto_gc() {
+    let dir = temp_store_dir("gzip-limits");
+    let fixture_dir = temp_store_dir("gzip-fixture");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    // 1. Transparent `.log.gz` ingest
+    let mut raw_log = String::new();
+    for i in 0..150 {
+        raw_log.push_str(&format!(
+            "2026-12-08T10:00:{:02}Z INFO [gz] line={i} req=abc{i}\n",
+            i % 60
+        ));
+    }
+    raw_log.push_str("2026-12-08T10:05:00Z ERROR [gz] gzip_needle_token_42 failure\n");
+
+    let gz_path = fixture_dir.join("prod.log.1.gz");
+    {
+        let mut member1 = GzEncoder::new(Vec::new(), Compression::default());
+        member1.write_all(raw_log.as_bytes()).unwrap();
+        let bytes1 = member1.finish().unwrap();
+
+        let second_part = "2026-12-08T10:06:00Z ERROR [gz] second_gzip_member_needle\n";
+        let mut member2 = GzEncoder::new(Vec::new(), Compression::default());
+        member2.write_all(second_part.as_bytes()).unwrap();
+        let bytes2 = member2.finish().unwrap();
+
+        let mut combined_gz = bytes1;
+        combined_gz.extend_from_slice(&bytes2);
+        std::fs::write(&gz_path, combined_gz).unwrap();
+    }
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store.ingest_file(&gz_path, None, None).unwrap();
+    assert_eq!(ing.page.format, FormatKind::Log);
+    assert!(ing.page.raw_bytes > raw_log.len());
+
+    let hits = store
+        .search(
+            "second_gzip_member_needle",
+            Some(&ing.page.id),
+            "bm25",
+            2,
+            1,
+        )
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].snippet.contains("second_gzip_member_needle"));
+
+    // 2. max_ingest_bytes rejects oversized raw & gzip inputs
+    let capped_dir = temp_store_dir("max-ingest-cap");
+    let mut capped = PageStore::open_with_limits(
+        &capped_dir,
+        StoreLimits {
+            max_ingest_bytes: 512,
+            auto_gc_max_bytes: None,
+            auto_gc_ttl: None,
+        },
+    )
+    .unwrap();
+    assert!(capped.ingest(&"x".repeat(600), "big.txt", None).is_err());
+    assert!(capped.ingest_file(&gz_path, None, None).is_err());
+
+    // 3. Auto-GC evicts oldest pages on ingest while preserving the newly ingested page
+    let auto_dir = temp_store_dir("auto-gc");
+    let mut auto_store = PageStore::open_with_limits(
+        &auto_dir,
+        StoreLimits {
+            max_ingest_bytes: 1024 * 1024,
+            auto_gc_max_bytes: Some(1), // Force eviction of all older pages
+            auto_gc_ttl: None,
+        },
+    )
+    .unwrap();
+
+    let p1 = auto_store
+        .ingest(&"page one unique content\n".repeat(40), "p1.txt", None)
+        .unwrap();
+    assert_eq!(auto_store.list_pages().len(), 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let p2 = auto_store
+        .ingest(&"page two unique content\n".repeat(40), "p2.txt", None)
+        .unwrap();
+    let active = auto_store.list_pages();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, p2.page.id);
+    assert!(auto_store.get_meta(&p1.page.id).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture_dir);
+    let _ = std::fs::remove_dir_all(&capped_dir);
+    let _ = std::fs::remove_dir_all(&auto_dir);
+}
+
+#[test]
+fn test_v04_tail_lines_and_jsonl_path_query() {
+    let dir = temp_store_dir("tail-jsonl");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    let lines_text: String = (1..=100)
+        .map(|i| format!("log line number {i}\n"))
+        .collect();
+    let ing = store
+        .ingest(&lines_text, "numbered.log", Some("log"))
+        .unwrap();
+
+    let tail = store
+        .read_page(
+            &ing.page.id,
+            &ReadOptions {
+                tail_lines: Some(5),
+                max_tokens: 1500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(tail.start_line, 96);
+    assert_eq!(tail.end_line, 100);
+    assert!(!tail.truncated);
+    assert!(tail.content.contains("96: log line number 96"));
+    assert!(tail.content.contains("100: log line number 100"));
+
+    // Verify MCP page_read supports tail_lines
+    let mut server = McpServer::new(PageStore::open(&dir).unwrap(), false);
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "page_read",
+            "arguments": {
+                "page_id": ing.page.id,
+                "tail_lines": 3
+            }
+        }
+    });
+    let resp = server.handle_raw_json(&req.to_string()).unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    let body = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(body.contains("lines=98..100/100"));
+    assert!(body.contains("100: log line number 100"));
+
+    // JSONL json_path queries
+    let jsonl = "{\"id\":1,\"err\":null,\"user\":{\"name\":\"alice\"}}\n{\"id\":2,\"err\":\"timeout\",\"user\":{\"name\":\"bob\"}}\n";
+    assert_eq!(query_json_path(jsonl, "[1].err").unwrap(), json!("timeout"));
+    assert_eq!(query_json_path(jsonl, "*.id").unwrap(), json!([1, 2]));
+    assert_eq!(
+        query_json_path(jsonl, "user.name").unwrap(),
+        json!(["alice", "bob"])
+    );
+
+    let jsonl_ing = store.ingest(jsonl, "events.jsonl", None).unwrap();
+    assert_eq!(jsonl_ing.page.format, FormatKind::Jsonl);
+    let q_slice = store
+        .read_page(
+            &jsonl_ing.page.id,
+            &ReadOptions {
+                json_path: Some("err"),
+                max_tokens: 500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(q_slice.content.contains("timeout"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v04_hook_json_and_raw_pipe() {
+    let dir = temp_store_dir("hook");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    // 1. Small PostToolUse JSON passes through as `{}` without storing.
+    let small_hook = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo ok" },
+        "tool_response": { "stdout": "ok\n", "stderr": "" }
+    })
+    .to_string();
+    let small_out = process_hook_input(&mut store, &small_hook, 200, None).unwrap();
+    assert!(!small_out.paged);
+    assert_eq!(small_out.output, "{}");
+    assert!(store.list_pages().is_empty());
+
+    // 2. Large PostToolUse JSON auto-pages and emits valid hookSpecificOutput JSON.
+    let big_stdout = (0..300)
+        .map(|i| format!("2026-12-08T12:00:00Z INFO test_case_{i} status=ok\n"))
+        .collect::<String>()
+        + "2026-12-08T12:00:01Z ERROR assertion_failed_hook_needle expected=42\n";
+    let large_hook = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "stdout": big_stdout, "stderr": "" }
+    })
+    .to_string();
+    let large_out = process_hook_input(&mut store, &large_hook, 200, None).unwrap();
+    assert!(large_out.paged);
+    let pid = large_out.page_id.clone().unwrap();
+    let parsed: Value = serde_json::from_str(&large_out.output).unwrap();
+    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert!(
+        parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains(&pid)
+    );
+
+    let hits = store
+        .search("assertion_failed_hook_needle", Some(&pid), "bm25", 2, 1)
+        .unwrap();
+    assert!(!hits.is_empty());
+
+    // 3. Raw text pipe pass-through and auto-paging
+    let small_raw = process_hook_input(&mut store, "short output\n", 200, None).unwrap();
+    assert!(!small_raw.paged);
+    assert_eq!(small_raw.output, "short output\n");
+
+    let big_raw_text = "noisy build output line with compiler details\n".repeat(120);
+    let big_raw = process_hook_input(&mut store, &big_raw_text, 100, Some("build-log")).unwrap();
+    assert!(big_raw.paged);
+    assert!(big_raw.output.contains("AUTO-PAGED by ctxpage-mcp"));
+    assert!(big_raw.output.contains(big_raw.page_id.as_deref().unwrap()));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

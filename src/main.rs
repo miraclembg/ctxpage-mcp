@@ -2,10 +2,13 @@
 
 use clap::{Parser, Subcommand};
 use ctxpage_mcp::bench::{run_1m_benchmark, run_path_benchmark};
+use ctxpage_mcp::hook::process_hook_input;
 use ctxpage_mcp::http::{HttpMcpConfig, serve_http};
 use ctxpage_mcp::mcp::McpServer;
 use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
-use ctxpage_mcp::store::{GcOptions, PageStore, parse_duration_spec};
+use ctxpage_mcp::store::{
+    DEFAULT_MAX_INGEST_BYTES, GcOptions, PageStore, ReadOptions, StoreLimits, parse_duration_spec,
+};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -23,6 +26,18 @@ struct Cli {
     /// Enable the `page_exec` shell tool in MCP mode (disabled by default for strict read-only safety)
     #[arg(long, global = true, default_value_t = false)]
     allow_exec: bool,
+
+    /// Maximum single-input ingest size in MiB (default: $CTXPAGE_MAX_INGEST_MB or 64)
+    #[arg(long, global = true)]
+    max_ingest_mb: Option<f64>,
+
+    /// Optional auto-GC total store cap in MiB on ingest (or $CTXPAGE_MAX_MB)
+    #[arg(long, global = true)]
+    max_store_mb: Option<f64>,
+
+    /// Optional auto-GC page TTL on ingest, e.g. 7d or 24h (or $CTXPAGE_TTL)
+    #[arg(long, global = true)]
+    ttl: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -44,6 +59,9 @@ enum Commands {
         /// Specific agents to configure (repeatable): claude, cursor, gemini, codex, opencode
         #[arg(long = "agent")]
         agents: Vec<String>,
+        /// Also install a PostToolUse Bash auto-paging hook for Claude Code (~/.claude/settings.json)
+        #[arg(long, default_value_t = false)]
+        with_hooks: bool,
         /// Preview changes without writing files
         #[arg(long, default_value_t = false)]
         dry_run: bool,
@@ -56,15 +74,24 @@ enum Commands {
     },
     /// Check binary, page store health, and which coding agents are configured
     Doctor,
-    /// Ingest a file (or stdin if '-' / omitted) into the lossless page store
+    /// Ingest a file (including `.gz`) or stdin ('-') into the lossless page store
     Ingest {
-        /// File path to ingest, or '-' for stdin
+        /// File path to ingest (plain text or `.gz`), or '-' for stdin
         #[arg(default_value = "-")]
         input: String,
         #[arg(short, long)]
         label: Option<String>,
         #[arg(short, long)]
         format: Option<String>,
+    },
+    /// Auto-page oversized Claude Code PostToolUse hook JSON or piped command output on stdin
+    Hook {
+        /// Outputs at or below this estimated token budget pass through unchanged
+        #[arg(long, default_value_t = 1500)]
+        inline_max_tokens: usize,
+        /// Optional label override for paged output
+        #[arg(short, long)]
+        label: Option<String>,
     },
     /// Search stored pages via BM25 or regex
     Search {
@@ -78,13 +105,16 @@ enum Commands {
         #[arg(short = 'C', long, default_value_t = 3)]
         context_lines: usize,
     },
-    /// Read an exact line slice, clean Markdown (for HTML), or JSON path from a stored page
+    /// Read an exact line slice, tail lines, clean Markdown (for HTML), or JSON/JSONL path from a stored page
     Read {
         page_id: String,
         #[arg(long)]
         start_line: Option<usize>,
         #[arg(long)]
         end_line: Option<usize>,
+        /// Read the last N lines of the page (overrides --start-line / --end-line)
+        #[arg(long)]
+        tail: Option<usize>,
         #[arg(long)]
         json_path: Option<String>,
         /// Convert HTML pages to clean Markdown before slicing
@@ -149,8 +179,81 @@ fn default_data_dir() -> PathBuf {
     home_dir().join(".ctxpage")
 }
 
+fn parse_env_f64(var: &str) -> Result<Option<f64>, String> {
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| format!("Invalid numeric value in {var}: '{raw}'")),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_store_limits(cli: &Cli) -> Result<StoreLimits, String> {
+    let max_ingest_mb = match cli.max_ingest_mb {
+        Some(v) => Some(v),
+        None => parse_env_f64("CTXPAGE_MAX_INGEST_MB")?,
+    };
+    let max_ingest_bytes = match max_ingest_mb {
+        Some(mb) => {
+            if !mb.is_finite() || mb <= 0.0 {
+                return Err("--max-ingest-mb / CTXPAGE_MAX_INGEST_MB must be > 0".to_string());
+            }
+            ((mb * 1024.0 * 1024.0).round() as usize).max(1)
+        }
+        None => DEFAULT_MAX_INGEST_BYTES,
+    };
+
+    let max_store_mb = match cli.max_store_mb {
+        Some(v) => Some(v),
+        None => parse_env_f64("CTXPAGE_MAX_MB")?,
+    };
+    let auto_gc_max_bytes = match max_store_mb {
+        Some(mb) => {
+            if !mb.is_finite() || mb < 0.0 {
+                return Err("--max-store-mb / CTXPAGE_MAX_MB must be >= 0".to_string());
+            }
+            Some((mb * 1024.0 * 1024.0).round() as u64)
+        }
+        None => None,
+    };
+
+    let ttl_spec = cli.ttl.clone().or_else(|| {
+        std::env::var("CTXPAGE_TTL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let auto_gc_ttl = match ttl_spec {
+        Some(spec) => Some(parse_duration_spec(&spec)?),
+        None => None,
+    };
+
+    Ok(StoreLimits {
+        max_ingest_bytes,
+        auto_gc_max_bytes,
+        auto_gc_ttl,
+    })
+}
+
+fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    std::io::stdin()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read stdin: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "stdin exceeds max ingest limit of {max_bytes} bytes (override with --max-ingest-mb or CTXPAGE_MAX_INGEST_MB)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let limits = resolve_store_limits(&cli)?;
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
     match cli.command.unwrap_or(Commands::Serve {
@@ -158,7 +261,7 @@ fn run() -> Result<(), String> {
         auth_token: None,
     }) {
         Commands::Serve { http, auth_token } => {
-            let store = PageStore::open(&data_dir)?;
+            let store = PageStore::open_with_limits(&data_dir, limits)?;
             let mut server = McpServer::new(store, cli.allow_exec);
             if let Some(bind_addr) = http {
                 serve_http(
@@ -174,6 +277,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Setup {
             agents,
+            with_hooks,
             dry_run,
             remove,
             no_backup,
@@ -187,6 +291,7 @@ fn run() -> Result<(), String> {
                 binary_path: current_binary_path(),
                 agents: parsed,
                 allow_exec: cli.allow_exec,
+                with_hooks,
                 dry_run,
                 remove,
                 no_backup,
@@ -207,12 +312,22 @@ fn run() -> Result<(), String> {
                     r.config_path.display()
                 );
                 if let Some(sp) = r.skill_path {
-                    println!(
-                        "{:12} {:16} {}",
-                        "",
-                        if remove { "skill removed" } else { "skill" },
-                        sp.display()
-                    );
+                    let skill_label = match (remove, dry_run) {
+                        (true, true) => "would rm skill",
+                        (true, false) => "skill removed",
+                        (false, true) => "would add skill",
+                        (false, false) => "skill",
+                    };
+                    println!("{:12} {:16} {}", "", skill_label, sp.display());
+                }
+                if let Some(hp) = r.hook_path {
+                    let hook_label = match (remove, dry_run) {
+                        (true, true) => "would rm hook",
+                        (true, false) => "hook removed",
+                        (false, true) => "would add hook",
+                        (false, false) => "hook",
+                    };
+                    println!("{:12} {:16} {}", "", hook_label, hp.display());
                 }
             }
             if !dry_run && !remove {
@@ -233,12 +348,10 @@ fn run() -> Result<(), String> {
             label,
             format,
         } => {
-            let mut store = PageStore::open(&data_dir)?;
+            let max_bytes = limits.max_ingest_bytes;
+            let mut store = PageStore::open_with_limits(&data_dir, limits)?;
             let res = if input == "-" {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .map_err(|e| format!("Failed to read stdin: {e}"))?;
+                let buf = read_stdin_bounded(max_bytes)?;
                 let lbl = label.as_deref().unwrap_or("stdin");
                 store.ingest(&buf, lbl, format.as_deref())?
             } else {
@@ -257,6 +370,21 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
+        Commands::Hook {
+            inline_max_tokens,
+            label,
+        } => {
+            let max_bytes = limits.max_ingest_bytes;
+            let mut store = PageStore::open_with_limits(&data_dir, limits)?;
+            let raw = read_stdin_bounded(max_bytes)?;
+            let outcome =
+                process_hook_input(&mut store, &raw, inline_max_tokens, label.as_deref())?;
+            print!("{}", outcome.output);
+            if !outcome.output.is_empty() && !outcome.output.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
         Commands::Search {
             query,
             page_id,
@@ -264,7 +392,7 @@ fn run() -> Result<(), String> {
             limit,
             context_lines,
         } => {
-            let mut store = PageStore::open(&data_dir)?;
+            let mut store = PageStore::open_with_limits(&data_dir, limits)?;
             let hits = store.search(&query, page_id.as_deref(), &mode, limit, context_lines)?;
             if hits.is_empty() {
                 println!("No matches found.");
@@ -288,18 +416,22 @@ fn run() -> Result<(), String> {
             page_id,
             start_line,
             end_line,
+            tail,
             json_path,
             markdown,
             max_tokens,
         } => {
-            let mut store = PageStore::open(&data_dir)?;
-            let slice = store.read_slice(
+            let mut store = PageStore::open_with_limits(&data_dir, limits)?;
+            let slice = store.read_page(
                 &page_id,
-                start_line,
-                end_line,
-                json_path.as_deref(),
-                markdown,
-                max_tokens,
+                &ReadOptions {
+                    start_line,
+                    end_line,
+                    tail_lines: tail,
+                    json_path: json_path.as_deref(),
+                    as_markdown: markdown,
+                    max_tokens,
+                },
             )?;
             println!(
                 "# {} ({}) L{}..L{}/{} tokens={} truncated={}\n{}",

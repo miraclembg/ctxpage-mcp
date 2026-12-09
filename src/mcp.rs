@@ -1,5 +1,5 @@
 use crate::analyzer::estimate_tokens;
-use crate::store::PageStore;
+use crate::store::{PageStore, ReadOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -186,7 +186,7 @@ impl McpServer {
             }),
             json!({
                 "name": "page_read",
-                "description": "Losslessly read an exact line range, clean Markdown (for HTML pages), or JSON path from a stored page, capped to a safe token budget.",
+                "description": "Losslessly read an exact line range, tail lines, clean Markdown (for HTML pages), or JSON/JSONL path from a stored page, capped to a safe token budget.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["page_id"],
@@ -194,7 +194,8 @@ impl McpServer {
                         "page_id": { "type": "string", "description": "Target page_id returned by page_ingest / page_exec / page_list." },
                         "start_line": { "type": "integer", "minimum": 1, "description": "1-based starting line number (default: 1)." },
                         "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line number (default: start_line + 79)." },
-                        "json_path": { "type": "string", "description": "Optional JSON path query (e.g. 'items[0].error' or 'users.*.email') for JSON pages." },
+                        "tail_lines": { "type": "integer", "minimum": 1, "description": "Read the last N lines of the page (like `tail -n N`); overrides start_line/end_line." },
+                        "json_path": { "type": "string", "description": "Optional JSON/JSONL path query (e.g. 'items[0].error', 'users.*.email', or '[1].err')." },
                         "as_markdown": { "type": "boolean", "default": false, "description": "For HTML pages, convert raw HTML to clean Markdown before slicing lines." },
                         "max_tokens": { "type": "integer", "minimum": 64, "maximum": 16000, "default": 1500 }
                     }
@@ -378,6 +379,10 @@ impl McpServer {
             .get("end_line")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
+        let tail_lines = args
+            .get("tail_lines")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
         let json_path = args.get("json_path").and_then(Value::as_str);
         let as_markdown = args
             .get("as_markdown")
@@ -388,13 +393,16 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(1500) as usize;
 
-        let slice = self.store.read_slice(
+        let slice = self.store.read_page(
             page_id,
-            start_line,
-            end_line,
-            json_path,
-            as_markdown,
-            max_tokens,
+            &ReadOptions {
+                start_line,
+                end_line,
+                tail_lines,
+                json_path,
+                as_markdown,
+                max_tokens,
+            },
         )?;
         let trunc_note = if slice.truncated {
             " [TRUNCATED at max_tokens cap]"
@@ -506,23 +514,12 @@ impl McpServer {
             .spawn()
             .map_err(|e| format!("Failed to spawn command: {e}"))?;
 
-        // Drain stdout and stderr concurrently so large outputs (>64 KiB pipe buffer) never deadlock.
+        // Drain stdout and stderr concurrently with a memory cap so large outputs never deadlock or OOM.
+        let max_bytes = self.store.limits().max_ingest_bytes;
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let stdout_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            }
-            buf
-        });
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            }
-            buf
-        });
+        let stdout_reader = std::thread::spawn(move || drain_pipe_capped(stdout_pipe, max_bytes));
+        let stderr_reader = std::thread::spawn(move || drain_pipe_capped(stderr_pipe, max_bytes));
 
         let deadline = Duration::from_secs(timeout_secs);
         let status = loop {
@@ -539,12 +536,15 @@ impl McpServer {
             std::thread::sleep(Duration::from_millis(20));
         };
 
-        let stdout_bytes = stdout_reader.join().unwrap_or_default();
-        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+        let (stdout_bytes, stdout_truncated) = stdout_reader.join().unwrap_or_default();
+        let (stderr_bytes, stderr_truncated) = stderr_reader.join().unwrap_or_default();
         let exit_code = status.code().unwrap_or(-1);
         let elapsed_ms = started.elapsed().as_millis();
 
         let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        if stdout_truncated {
+            combined.push_str("\n... [stdout truncated at max_ingest_bytes cap]\n");
+        }
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         if !stderr.is_empty() {
             if !combined.is_empty() && !combined.ends_with('\n') {
@@ -552,6 +552,16 @@ impl McpServer {
             }
             combined.push_str("--- stderr ---\n");
             combined.push_str(&stderr);
+            if stderr_truncated {
+                combined.push_str("\n... [stderr truncated at max_ingest_bytes cap]\n");
+            }
+        }
+        if combined.len() > max_bytes {
+            let mut cut = max_bytes;
+            while cut > 0 && !combined.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            combined.truncate(cut);
         }
 
         let raw_tokens = estimate_tokens(&combined);
@@ -612,4 +622,32 @@ impl McpServer {
             }]
         }))
     }
+}
+
+fn drain_pipe_capped<R: std::io::Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, bool) {
+    let Some(mut reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < max_bytes {
+                    let room = max_bytes - kept.len();
+                    if n <= room {
+                        kept.extend_from_slice(&chunk[..n]);
+                    } else {
+                        kept.extend_from_slice(&chunk[..room]);
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
 }

@@ -2,6 +2,7 @@
 
 pub mod analyzer;
 pub mod bench;
+pub mod hook;
 pub mod http;
 pub mod index;
 pub mod mcp;

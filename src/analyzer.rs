@@ -67,7 +67,8 @@ pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) ->
         return kind;
     }
 
-    let lower_label = label.to_ascii_lowercase();
+    let raw_lower = label.to_ascii_lowercase();
+    let lower_label = raw_lower.strip_suffix(".gz").unwrap_or(&raw_lower);
     if lower_label.ends_with(".jsonl") || lower_label.ends_with(".ndjson") {
         return FormatKind::Jsonl;
     }
@@ -77,7 +78,7 @@ pub fn detect_format(content: &str, label: &str, explicit_hint: Option<&str>) ->
     if lower_label.ends_with(".diff") || lower_label.ends_with(".patch") {
         return FormatKind::Diff;
     }
-    if lower_label.ends_with(".log") {
+    if lower_label.ends_with(".log") || lower_label.contains(".log.") {
         return FormatKind::Log;
     }
     if lower_label.ends_with(".md") || lower_label.ends_with(".markdown") {
@@ -750,9 +751,34 @@ fn summarize_text(content: &str) -> String {
 }
 
 /// Evaluate a lightweight dot/bracket/wildcard JSON path (e.g. `items[0].name`, `users.*.email`).
+/// Supports both JSON documents and newline-delimited JSONL payloads (e.g. `[1].err`, `*.id`, `err`).
 pub fn query_json_path(content: &str, path: &str) -> Result<Value, String> {
-    let root: Value = serde_json::from_str(content).map_err(|e| format!("Invalid JSON: {e}"))?;
-    let tokens = parse_json_path(path)?;
+    let (root, is_jsonl) = match serde_json::from_str::<Value>(content) {
+        Ok(val) => (val, false),
+        Err(orig_err) => {
+            let mut records = Vec::new();
+            let mut invalid = 0usize;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => records.push(v),
+                    Err(_) => invalid += 1,
+                }
+            }
+            if records.is_empty() || invalid > records.len() {
+                return Err(format!("Invalid JSON: {orig_err}"));
+            }
+            (Value::Array(records), true)
+        }
+    };
+
+    let mut tokens = parse_json_path(path)?;
+    if is_jsonl && matches!(tokens.first(), Some(PathStep::Key(_))) {
+        tokens.insert(0, PathStep::Wildcard);
+    }
     let has_wildcard = tokens.iter().any(|t| matches!(t, PathStep::Wildcard));
     let matches = eval_json_path(&root, &tokens);
     if has_wildcard {

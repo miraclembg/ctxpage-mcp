@@ -382,25 +382,78 @@ impl Bm25Index {
     }
 }
 
-/// Fast ASCII/Unicode alphanumeric lowercasing tokenizer (splits snake_case & camelCase-adjacent symbols).
+/// Fast ASCII/Unicode alphanumeric tokenizer that splits `snake_case`, `kebab-case`,
+/// and `CamelCase` / acronym runs (e.g. `HTTPServerError` -> `httpservererror`, `http`, `server`, `error`).
 pub fn tokenize_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut buf = String::new();
+    let mut raw = Vec::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                buf.push(lc);
+            raw.push(ch);
+        } else if !raw.is_empty() {
+            emit_identifier_tokens(&raw, &mut out);
+            raw.clear();
+        }
+    }
+    if !raw.is_empty() {
+        emit_identifier_tokens(&raw, &mut out);
+    }
+    out
+}
+
+fn emit_identifier_tokens(chars: &[char], out: &mut Vec<String>) {
+    let mut full = String::with_capacity(chars.len());
+    let mut has_upper = false;
+    let mut has_lower = false;
+    for &ch in chars {
+        if ch.is_uppercase() {
+            has_upper = true;
+        } else if ch.is_lowercase() {
+            has_lower = true;
+        }
+        for lc in ch.to_lowercase() {
+            full.push(lc);
+        }
+    }
+
+    if full.chars().count() < 2 {
+        return;
+    }
+
+    // Fast path: all-lowercase, all-uppercase, or numeric runs have no CamelCase boundaries.
+    if !(has_upper && has_lower) {
+        out.push(full);
+        return;
+    }
+
+    let mut sub_start = 0usize;
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = (prev.is_lowercase() && cur.is_uppercase())
+            || (prev.is_uppercase() && cur.is_uppercase() && next.is_some_and(char::is_lowercase))
+            || (prev.is_ascii_digit() && cur.is_uppercase());
+        if boundary {
+            parts.push((sub_start, i));
+            sub_start = i;
+        }
+    }
+    parts.push((sub_start, chars.len()));
+
+    out.push(full);
+    if parts.len() > 1 {
+        for (s, e) in parts {
+            let mut sub = String::with_capacity(e - s);
+            for &ch in &chars[s..e] {
+                for lc in ch.to_lowercase() {
+                    sub.push(lc);
+                }
             }
-        } else if !buf.is_empty() {
-            if buf.len() >= 2 {
-                out.push(std::mem::take(&mut buf));
-            } else {
-                buf.clear();
+            if sub.chars().count() >= 2 {
+                out.push(sub);
             }
         }
     }
-    if buf.len() >= 2 {
-        out.push(buf);
-    }
-    out
 }

@@ -2,13 +2,13 @@ use crate::analyzer::{detect_format, estimate_tokens, query_json_path, summarize
 use crate::index::{Bm25Index, PageIndex, search_page_indices};
 use crate::types::{IngestResult, PageMeta, ReadSlice, SavingsTelemetry, SearchHit};
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
+use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_STALE_LOCK_AGE: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_INGEST_BYTES: usize = 64 * 1024 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_OWNER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -26,6 +27,33 @@ struct StoreManifest {
     total_ingested_pages: usize,
     total_raw_tokens_ever: usize,
     total_delivered_tokens_ever: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreLimits {
+    pub max_ingest_bytes: usize,
+    pub auto_gc_max_bytes: Option<u64>,
+    pub auto_gc_ttl: Option<Duration>,
+}
+
+impl Default for StoreLimits {
+    fn default() -> Self {
+        Self {
+            max_ingest_bytes: DEFAULT_MAX_INGEST_BYTES,
+            auto_gc_max_bytes: None,
+            auto_gc_ttl: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadOptions<'a> {
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub tail_lines: Option<usize>,
+    pub json_path: Option<&'a str>,
+    pub as_markdown: bool,
+    pub max_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -198,10 +226,15 @@ pub struct PageStore {
     manifest_stamp: Option<(u64, Option<SystemTime>)>,
     page_indices: HashMap<String, PageIndex>,
     legacy_index: Option<Bm25Index>,
+    limits: StoreLimits,
 }
 
 impl PageStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_limits(root, StoreLimits::default())
+    }
+
+    pub fn open_with_limits(root: impl AsRef<Path>, limits: StoreLimits) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("pages"))
             .map_err(|e| format!("Failed to create store directory {}: {e}", root.display()))?;
@@ -215,11 +248,20 @@ impl PageStore {
             manifest_stamp,
             page_indices: HashMap::new(),
             legacy_index: None,
+            limits,
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn limits(&self) -> &StoreLimits {
+        &self.limits
+    }
+
+    pub fn set_limits(&mut self, limits: StoreLimits) {
+        self.limits = limits;
     }
 
     /// Reload `manifest.json` if it was modified on disk by another CLI or MCP process.
@@ -241,6 +283,14 @@ impl PageStore {
         label: &str,
         format_hint: Option<&str>,
     ) -> Result<IngestResult, String> {
+        if content.len() > self.limits.max_ingest_bytes {
+            return Err(format!(
+                "Input '{label}' ({} bytes) exceeds max ingest limit of {} bytes (override with --max-ingest-mb or CTXPAGE_MAX_INGEST_MB)",
+                content.len(),
+                self.limits.max_ingest_bytes
+            ));
+        }
+
         let sha = sha256_hex(content.as_bytes());
         let id = format!("pg_{}", &sha[..12]);
 
@@ -328,7 +378,21 @@ impl PageStore {
             }
         };
 
-        self.page_indices.insert(id, page_index);
+        self.page_indices.insert(id.clone(), page_index);
+
+        if !result.deduplicated
+            && (self.limits.auto_gc_max_bytes.is_some() || self.limits.auto_gc_ttl.is_some())
+        {
+            let _ = self.gc_with_protected(
+                &GcOptions {
+                    max_bytes: self.limits.auto_gc_max_bytes,
+                    older_than: self.limits.auto_gc_ttl,
+                    dry_run: false,
+                },
+                Some(&id),
+            );
+        }
+
         Ok(result)
     }
 
@@ -339,11 +403,10 @@ impl PageStore {
         format_hint: Option<&str>,
     ) -> Result<IngestResult, String> {
         let path = file_path.as_ref();
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read file {}: {e}", path.display()))?;
         let derived_label = label
             .map(ToString::to_string)
             .unwrap_or_else(|| path.display().to_string());
+        let content = read_text_file_bounded(path, self.limits.max_ingest_bytes)?;
         self.ingest(&content, &derived_label, format_hint)
     }
 
@@ -581,6 +644,24 @@ impl PageStore {
         as_markdown: bool,
         max_tokens: usize,
     ) -> Result<ReadSlice, String> {
+        self.read_page(
+            page_id,
+            &ReadOptions {
+                start_line,
+                end_line,
+                tail_lines: None,
+                json_path,
+                as_markdown,
+                max_tokens,
+            },
+        )
+    }
+
+    pub fn read_page(
+        &mut self,
+        page_id: &str,
+        opts: &ReadOptions<'_>,
+    ) -> Result<ReadSlice, String> {
         self.refresh()?;
         let meta = self
             .manifest
@@ -589,9 +670,9 @@ impl PageStore {
             .cloned()
             .ok_or_else(|| format!("Page not found: {page_id}"))?;
         let raw = self.load_raw(page_id)?;
-        let max_tokens = max_tokens.clamp(64, 16_000);
+        let max_tokens = opts.max_tokens.clamp(64, 16_000);
 
-        if let Some(path) = json_path {
+        if let Some(path) = opts.json_path {
             let val = query_json_path(&raw, path)?;
             let pretty = serde_json::to_string_pretty(&val)
                 .map_err(|e| format!("Failed to serialize JSON query result: {e}"))?;
@@ -610,7 +691,7 @@ impl PageStore {
             });
         }
 
-        let effective = if as_markdown {
+        let effective = if opts.as_markdown {
             crate::analyzer::html_to_markdown(&raw)
         } else {
             raw
@@ -631,29 +712,54 @@ impl PageStore {
             });
         }
 
-        let s_line = start_line.unwrap_or(1).max(1).min(total_lines);
-        let e_line = end_line
-            .unwrap_or((s_line + 79).min(total_lines))
-            .max(s_line)
-            .min(total_lines);
+        let (actual_start, actual_end, truncated, out_lines) = if let Some(tail) = opts.tail_lines {
+            let n = tail.max(1).min(total_lines);
+            let s_line = total_lines - n + 1;
+            let mut rev_lines = Vec::new();
+            let mut used_tokens = 0usize;
+            let mut first_kept = total_lines;
+            let mut trunc = false;
 
-        let mut out_lines = Vec::new();
-        let mut used_tokens = 0usize;
-        let mut actual_end = s_line.saturating_sub(1);
-        let mut truncated = false;
-
-        for (offset, &line) in lines[s_line - 1..e_line].iter().enumerate() {
-            let line_no = s_line + offset;
-            let formatted = format!("{line_no}: {line}");
-            let cost = estimate_tokens(&formatted) + 1;
-            if used_tokens + cost > max_tokens && !out_lines.is_empty() {
-                truncated = true;
-                break;
+            for line_no in (s_line..=total_lines).rev() {
+                let formatted = format!("{line_no}: {}", lines[line_no - 1]);
+                let cost = estimate_tokens(&formatted) + 1;
+                if used_tokens + cost > max_tokens && !rev_lines.is_empty() {
+                    trunc = true;
+                    break;
+                }
+                rev_lines.push(formatted);
+                used_tokens += cost;
+                first_kept = line_no;
             }
-            out_lines.push(formatted);
-            used_tokens += cost;
-            actual_end = line_no;
-        }
+            rev_lines.reverse();
+            (first_kept, total_lines, trunc, rev_lines)
+        } else {
+            let s_line = opts.start_line.unwrap_or(1).max(1).min(total_lines);
+            let e_line = opts
+                .end_line
+                .unwrap_or((s_line + 79).min(total_lines))
+                .max(s_line)
+                .min(total_lines);
+
+            let mut out = Vec::new();
+            let mut used_tokens = 0usize;
+            let mut end_kept = s_line.saturating_sub(1);
+            let mut trunc = false;
+
+            for (offset, &line) in lines[s_line - 1..e_line].iter().enumerate() {
+                let line_no = s_line + offset;
+                let formatted = format!("{line_no}: {line}");
+                let cost = estimate_tokens(&formatted) + 1;
+                if used_tokens + cost > max_tokens && !out.is_empty() {
+                    trunc = true;
+                    break;
+                }
+                out.push(formatted);
+                used_tokens += cost;
+                end_kept = line_no;
+            }
+            (s_line, end_kept, trunc, out)
+        };
 
         let content = out_lines.join("\n");
         let delivered_tokens = estimate_tokens(&content);
@@ -663,7 +769,7 @@ impl PageStore {
             page_id: meta.id,
             label: meta.label,
             format: meta.format,
-            start_line: s_line,
+            start_line: actual_start,
             end_line: actual_end,
             total_lines,
             delivered_tokens,
@@ -717,6 +823,14 @@ impl PageStore {
 
     /// Prune oldest pages first according to `older_than` and/or `max_bytes`.
     pub fn gc(&mut self, opts: &GcOptions) -> Result<GcReport, String> {
+        self.gc_with_protected(opts, None)
+    }
+
+    fn gc_with_protected(
+        &mut self,
+        opts: &GcOptions,
+        protected_id: Option<&str>,
+    ) -> Result<GcReport, String> {
         if opts.max_bytes.is_none() && opts.older_than.is_none() {
             return Err(
                 "Specify at least one GC policy: --max-mb <N> and/or --older-than <7d|24h|30m>"
@@ -753,7 +867,8 @@ impl PageStore {
         if let Some(older_than) = opts.older_than {
             let max_age_ms = older_than.as_millis();
             for entry in entries {
-                if now_ms.saturating_sub(entry.2) >= max_age_ms {
+                let is_protected = protected_id == Some(entry.0.as_str());
+                if !is_protected && now_ms.saturating_sub(entry.2) >= max_age_ms {
                     removed_pages.push(GcRemovedPage {
                         id: entry.0,
                         label: entry.1,
@@ -774,7 +889,8 @@ impl PageStore {
 
         if let Some(max_bytes) = opts.max_bytes {
             for entry in kept {
-                if remaining_bytes > max_bytes {
+                let is_protected = protected_id == Some(entry.0.as_str());
+                if !is_protected && remaining_bytes > max_bytes {
                     remaining_bytes = remaining_bytes.saturating_sub(entry.3);
                     removed_pages.push(GcRemovedPage {
                         id: entry.0,
@@ -920,6 +1036,55 @@ pub fn parse_duration_spec(spec: &str) -> Result<Duration, String> {
         .checked_mul(multiplier)
         .ok_or_else(|| format!("Duration '{spec}' overflows supported range"))?;
     Ok(Duration::from_secs(secs))
+}
+
+/// Read a UTF-8 text file (transparently decompressing `.gz` / gzip magic header)
+/// while enforcing a strict maximum byte limit to avoid OOM or gzip bombs.
+pub fn read_text_file_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed to read file {}: {e}", path.display()))?;
+
+    let mut magic = [0u8; 2];
+    let mut n = 0usize;
+    while n < magic.len() {
+        match file.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read file {}: {e}", path.display())),
+        }
+    }
+    let is_gzip = (n == 2 && magic == [0x1f, 0x8b])
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+
+    let combined = io::Cursor::new(&magic[..n]).chain(file);
+    let limit_u64 = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+
+    if is_gzip {
+        let mut decoder = MultiGzDecoder::new(combined).take(limit_u64);
+        decoder
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to decompress gzip file {}: {e}", path.display()))?;
+    } else {
+        let mut limited = combined.take(limit_u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read file {}: {e}", path.display()))?;
+    }
+
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File {} exceeds max ingest limit of {} bytes (override with --max-ingest-mb or CTXPAGE_MAX_INGEST_MB)",
+            path.display(),
+            max_bytes
+        ));
+    }
+
+    String::from_utf8(buf).map_err(|e| format!("File {} is not valid UTF-8: {e}", path.display()))
 }
 
 fn manifest_file_stamp(root: &Path) -> Option<(u64, Option<SystemTime>)> {

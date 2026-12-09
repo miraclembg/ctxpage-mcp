@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 - 2026-12-08
+
+- Fixed pipe buffer deadlock in `page_exec` when child commands emit >64 KiB to stdout/stderr by draining both streams concurrently in memory-capped reader threads.
+- Added automatic `manifest.json` change detection (`PageStore::refresh`) so long-running MCP servers stay synchronized with concurrent CLI/hook ingests and GC runs, and rejected corrupt non-empty `manifest.json` instead of silently overwriting it.
+- Hardened HTTP MCP transport (`src/http.rs`) with 30s socket I/O timeouts, header count/size limits, strict `Content-Length` validation (`400 Bad Request`), and constant-time Bearer token comparison.
+- Fixed Markdown outline extraction to ignore `#` comments inside fenced code blocks, detected `.lock` files as `code`, fixed `context_lines=0` clamping in BM25 search, fixed `&amp;` double-unescaping and `<pre>` indentation in `html_to_markdown`, made log cluster tie-breaking deterministic, made wildcard `json_path` queries always return JSON arrays, and preserved original `.ctxpage.bak` backups across repeated `setup` runs.
+- Added `CamelCase` and acronym sub-token indexing to `tokenize_terms` (`HTTPServerError`, `NullPointerException`, `getUserById`) while keeping full identifiers indexed.
+- Added transparent single- and multi-member `.gz` decompression in `ingest_file` / `page_ingest`, plus configurable `--max-ingest-mb` / `CTXPAGE_MAX_INGEST_MB` (default 64 MiB) and automatic GC via `--max-store-mb` / `CTXPAGE_MAX_MB` and `--ttl` / `CTXPAGE_TTL`.
+- Added `tail_lines` / `--tail` support to `page_read` and `read`, plus `json_path` querying over newline-delimited JSONL payloads.
+- Added `ctxpage-mcp hook` (Claude Code `PostToolUse` JSON and raw shell-pipe auto-paging) and opt-in `ctxpage-mcp setup --with-hooks`.
+- Added `[package.metadata.binstall]` to `Cargo.toml`, `scripts/install-release.sh`, `Formula/ctxpage-mcp.rb`, and cross-platform CI testing across Linux, macOS, and Windows.
+
 ## 0.3.0 - 2026-12-08
 
 - Replaced monolithic `index.json` rewrites with per-page compressed BM25 indices (`pages/<id>.idx.zlib`) so ingest and delete are O(1) with respect to other pages, while preserving read fallback for legacy `index.json` stores.

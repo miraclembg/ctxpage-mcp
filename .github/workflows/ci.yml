@@ -7,6 +7,7 @@ on:
 
 jobs:
   check:
+    name: Lint, Benchmark & Release Smoke (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,9 +18,20 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --all-targets
       - name: Release build & 1M-token benchmark smoke check
         run: |
           cargo build --release
           ./target/release/ctxpage-mcp bench
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --all-targets

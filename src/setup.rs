@@ -103,6 +103,7 @@ pub struct SetupOptions {
     pub binary_path: String,
     pub agents: Vec<AgentKind>,
     pub allow_exec: bool,
+    pub with_hooks: bool,
     pub dry_run: bool,
     pub remove: bool,
     pub no_backup: bool,
@@ -113,6 +114,7 @@ pub struct SetupActionReport {
     pub agent: AgentKind,
     pub config_path: PathBuf,
     pub skill_path: Option<PathBuf>,
+    pub hook_path: Option<PathBuf>,
     pub action: String,
 }
 
@@ -135,6 +137,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<SetupActionReport>, String> 
     for agent in targets {
         let cfg_path = agent.config_path(&opts.home);
         let skill_path = agent.skill_path(&opts.home);
+        let mut hook_path = None;
 
         let action = match agent {
             AgentKind::Codex => {
@@ -169,6 +172,12 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<SetupActionReport>, String> 
             }
             AgentKind::Claude | AgentKind::Cursor | AgentKind::Gemini => {
                 setup_json_mcp(&cfg_path, "mcpServers", false, opts)?;
+                if agent == AgentKind::Claude && (opts.with_hooks || opts.remove) {
+                    let hp = opts.home.join(".claude").join("settings.json");
+                    if setup_claude_hook(&hp, opts)? {
+                        hook_path = Some(hp);
+                    }
+                }
                 if opts.remove {
                     if opts.dry_run {
                         "would remove"
@@ -206,11 +215,110 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<SetupActionReport>, String> 
             agent,
             config_path: cfg_path,
             skill_path,
+            hook_path,
             action,
         });
     }
 
     Ok(reports)
+}
+
+fn setup_claude_hook(path: &Path, opts: &SetupOptions) -> Result<bool, String> {
+    if opts.remove && !path.exists() {
+        return Ok(false);
+    }
+
+    let mut root: Value = if path.exists() {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?
+        }
+    } else {
+        json!({})
+    };
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("Root of {} must be a JSON object", path.display()))?;
+
+    let is_ctxpage_hook = |entry: &Value| -> bool {
+        entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|h| {
+                    h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|cmd| cmd.contains("ctxpage-mcp") && cmd.contains(" hook"))
+                })
+            })
+    };
+
+    if opts.remove {
+        let Some(post_arr) = obj
+            .get_mut("hooks")
+            .and_then(Value::as_object_mut)
+            .and_then(|h| h.get_mut("PostToolUse"))
+            .and_then(Value::as_array_mut)
+        else {
+            return Ok(false);
+        };
+        let before = post_arr.len();
+        post_arr.retain(|entry| !is_ctxpage_hook(entry));
+        if post_arr.len() == before {
+            return Ok(false);
+        }
+    } else {
+        let hooks_obj = obj
+            .entry("hooks".to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| format!("'hooks' in {} is not a JSON object", path.display()))?;
+        let post_arr = hooks_obj
+            .entry("PostToolUse".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                format!(
+                    "'hooks.PostToolUse' in {} is not a JSON array",
+                    path.display()
+                )
+            })?;
+
+        let cmd = if opts.binary_path.contains(' ') {
+            format!("\"{}\" hook", opts.binary_path)
+        } else {
+            format!("{} hook", opts.binary_path)
+        };
+        let new_entry = json!({
+            "matcher": "Bash",
+            "hooks": [{
+                "type": "command",
+                "command": cmd
+            }]
+        });
+        post_arr.retain(|entry| !is_ctxpage_hook(entry));
+        post_arr.push(new_entry);
+    }
+
+    if opts.dry_run {
+        return Ok(true);
+    }
+
+    backup_if_needed(path, opts.no_backup)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+    }
+    let formatted =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(path, format!("{formatted}\n"))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 fn setup_json_mcp(
