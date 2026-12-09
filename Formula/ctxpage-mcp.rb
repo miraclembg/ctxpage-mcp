@@ -1,30 +1,30 @@
 class CtxpageMcp < Formula
   desc "Local MCP server and CLI in safe Rust for disk-backed paging and search"
   homepage "https://github.com/miraclembg/ctxpage-mcp"
-  version "1.1.1"
+  version "1.1.2"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/miraclembg/ctxpage-mcp/releases/download/v#{version}/ctxpage-mcp-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "9ad633613ddc36a337c2ef34078fdd8fde846d648b20b57b82424ab4e572decd"
+      sha256 "ddc4244a0d2c6e0f32bd053f8a858de125716ca5fd3c0437ab88a1d5e8244e61"
     end
 
     on_intel do
       url "https://github.com/miraclembg/ctxpage-mcp/releases/download/v#{version}/ctxpage-mcp-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "2e4b9a16921452a5e543174c57071e4501375f80ece3dccdc29c1ac76a3096c0"
+      sha256 "0d09fea1fd8fe7e6a1ce37001fb2a227285dbb0f85eb3b8a21abafb25bec3f31"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/miraclembg/ctxpage-mcp/releases/download/v#{version}/ctxpage-mcp-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "f4856ec5837881dd4a82ff6c198e15d452919bb719e44af89629f763e3febafa"
+      sha256 "b86cd21e156afdab242b6e0fd6cab94516f208ce0b0eb51175d3a0e61f2bf341"
     end
 
     on_intel do
       url "https://github.com/miraclembg/ctxpage-mcp/releases/download/v#{version}/ctxpage-mcp-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "9dfc0f01917b60d66eacfbf7b38b40ceeba4810a76ea374ba41763a3c2e89170"
+      sha256 "9812bc30701f6de386c74884f95ef392f6ffa8847dc3170773f8485bf69ab501"
     end
   end
 
