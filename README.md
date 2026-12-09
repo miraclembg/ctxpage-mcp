@@ -19,7 +19,13 @@ Works with any MCP client (Claude Code, Cursor, Gemini CLI, Codex CLI, OpenCode,
 
 ## Install
 
-Download a prebuilt stripped release binary and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases) (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, Windows `x86_64`).
+Prebuilt binary (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, verifies `SHA256SUMS.txt` before extracting to `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miraclembg/ctxpage-mcp/main/scripts/install-release.sh | sh
+```
+
+Pin a specific release or target directory with `VERSION=v0.3.0` and `INSTALL_DIR=/path/to/bin`. Windows `x86_64` archives and checksums are available on [GitHub Releases](https://github.com/miraclembg/ctxpage-mcp/releases), and a Homebrew formula is included at [Formula/ctxpage-mcp.rb](Formula/ctxpage-mcp.rb).
 
 Or build from source (Rust 1.85+):
 

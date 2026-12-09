@@ -5,9 +5,13 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/miraclembg/ctxpage-mcp"
+homepage = "https://github.com/miraclembg/ctxpage-mcp#readme"
+documentation = "https://docs.rs/ctxpage-mcp"
+readme = "README.md"
 description = "Local MCP server and CLI in safe Rust for disk-backed paging and search over large logs, JSON, HTML, diffs, and code."
 keywords = ["mcp", "llm", "context", "paging", "bm25"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/*", "examples/*", "scripts/*", "docs/*", "Formula/*"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
