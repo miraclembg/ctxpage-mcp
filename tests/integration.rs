@@ -141,10 +141,12 @@ fn test_setup_and_doctor_across_all_agents() {
     };
 
     let reports = run_setup(&opts).unwrap();
-    assert_eq!(reports.len(), 5);
+    assert_eq!(reports.len(), 7);
     assert!(fake_home.join(".claude.json").exists());
     assert!(fake_home.join(".claude/settings.json").exists());
     assert!(fake_home.join(".cursor/mcp.json").exists());
+    assert!(fake_home.join(".codeium/windsurf/mcp_config.json").exists());
+    assert!(fake_home.join(".vscode/mcp.json").exists());
     assert!(fake_home.join(".gemini/settings.json").exists());
     assert!(fake_home.join(".codex/config.toml").exists());
     assert!(fake_home.join(".config/opencode/opencode.json").exists());
@@ -928,6 +930,7 @@ fn test_v04_gzip_ingest_max_limit_and_auto_gc() {
             max_ingest_bytes: 512,
             auto_gc_max_bytes: None,
             auto_gc_ttl: None,
+            redact_secrets: false,
         },
     )
     .unwrap();
@@ -942,6 +945,7 @@ fn test_v04_gzip_ingest_max_limit_and_auto_gc() {
             max_ingest_bytes: 1024 * 1024,
             auto_gc_max_bytes: Some(1), // Force eviction of all older pages
             auto_gc_ttl: None,
+            redact_secrets: false,
         },
     )
     .unwrap();
@@ -1716,4 +1720,452 @@ fn test_v05_audit_edge_cases() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[test]
+fn test_v10_mcp_protocol_conformance() {
+    let dir = temp_store_dir("v10-conformance");
+    let store = PageStore::open(&dir).unwrap();
+    let mut server = McpServer::new(store, true);
+
+    // 1. Initialize declares tools, resources, and prompts capabilities
+    let init = server
+        .handle_raw_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#)
+        .unwrap();
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. Every tool carries official MCP annotations
+    let tools_resp = server
+        .handle_raw_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let ann = &t["annotations"];
+        assert!(ann.is_object(), "missing annotations on {name}");
+        assert!(ann["readOnlyHint"].is_boolean());
+        assert!(ann["destructiveHint"].is_boolean());
+        assert!(ann["idempotentHint"].is_boolean());
+        assert!(ann["openWorldHint"].is_boolean());
+        if matches!(
+            name,
+            "page_search" | "page_read" | "page_list" | "page_stats"
+        ) {
+            assert_eq!(ann["readOnlyHint"], true, "{name} should be readOnly");
+            assert_eq!(ann["destructiveHint"], false);
+        }
+        if matches!(name, "page_delete" | "page_exec") {
+            assert_eq!(ann["destructiveHint"], true, "{name} should be destructive");
+        }
+    }
+
+    // 3. JSON-RPC 2.0 batching (notifications omitted from batch reply; empty batch -> -32600)
+    let batch = r#"[
+        {"jsonrpc":"2.0","id":10,"method":"ping"},
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","id":11,"method":"resources/templates/list"}
+    ]"#;
+    let batch_resp = server.handle_raw_json(batch).unwrap();
+    let arr = batch_resp.as_array().expect("batch array response");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 10);
+    assert_eq!(arr[1]["id"], 11);
+    let templates = arr[1]["result"]["resourceTemplates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+
+    let empty_batch = server.handle_raw_json("[]").unwrap();
+    assert_eq!(empty_batch["error"]["code"], -32600);
+
+    // 4. prompts/list & prompts/get
+    let plist = server
+        .handle_raw_json(r#"{"jsonrpc":"2.0","id":12,"method":"prompts/list"}"#)
+        .unwrap();
+    assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 4);
+
+    let pget = server
+        .handle_raw_json(
+            r#"{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"analyze-har","arguments":{"file_path":"trace.har"}}}"#,
+        )
+        .unwrap();
+    let msg = pget["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("trace.har"));
+    assert!(msg.contains("json_path"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v10_streamable_http_session_origin_and_delete() {
+    let dir = temp_store_dir("v10-http");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let dir_clone = dir.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let store = PageStore::open(&dir_clone).unwrap();
+        let mut server = McpServer::new(store, false);
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_connection(stream, &mut server, Some("tok123"));
+        }
+    });
+
+    let send_raw = |req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Cross-origin DNS-rebinding attack rejected with 403
+    let evil = send_raw(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://attacker.example\r\nAuthorization: Bearer tok123\r\n\r\n",
+    );
+    assert!(evil.starts_with("HTTP/1.1 403 Forbidden"), "{evil}");
+
+    // 2. Loopback Origin allowed
+    let ok_local = send_raw(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:6274\r\nAuthorization: Bearer tok123\r\n\r\n",
+    );
+    assert!(ok_local.starts_with("HTTP/1.1 200 OK"), "{ok_local}");
+
+    // 3. POST /mcp initialize emits Mcp-Session-Id header
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{init_body}",
+        init_body.len()
+    );
+    let init_resp = send_raw(&init_req);
+    assert!(init_resp.starts_with("HTTP/1.1 200 OK"), "{init_resp}");
+    let sid = init_resp
+        .lines()
+        .find_map(|l| l.strip_prefix("Mcp-Session-Id: "))
+        .expect("Mcp-Session-Id header")
+        .trim()
+        .to_string();
+    assert_eq!(sid.len(), 32);
+
+    // 4. DELETE /mcp terminates session with 204
+    let del_req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok123\r\nMcp-Session-Id: {sid}\r\n\r\n"
+    );
+    let del_resp = send_raw(&del_req);
+    assert!(
+        del_resp.starts_with("HTTP/1.1 204 No Content"),
+        "{del_resp}"
+    );
+
+    srv_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v10_secret_redaction_engine_and_har_url_masking() {
+    let sample = concat!(
+        "Authorization: Bearer super_secret_token_99999\n",
+        "Authorization: Bearer super_secret_token_99999\n",
+        "aws=AKIAIOSFODNN7EXAMPLE\n",
+        "gh=ghp_1234567890abcdef1234567890abcdef1234\n",
+        "db=postgres://admin:UltraSecretPass!@db.internal:5432/prod\n",
+        "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\n"
+    );
+    let rep = ctxpage_mcp::redact::redact_text(sample);
+    assert!(rep.redactions >= 7, "redactions={}", rep.redactions);
+    assert!(!rep.text.contains("super_secret_token_99999"));
+    assert!(!rep.text.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!rep.text.contains("ghp_1234567890abcdef"));
+    assert!(!rep.text.contains("UltraSecretPass!"));
+    assert!(!rep.text.contains("MIIEvQIBADAN"));
+    // Deterministic correlation: both identical Bearer lines share the exact same tag
+    let lines: Vec<&str> = rep.text.lines().collect();
+    assert_eq!(lines[0], lines[1]);
+    assert!(lines[0].contains("[REDACTED:AUTH_HEADER:"));
+    assert!(
+        rep.text
+            .contains("postgres://admin:[REDACTED:URL_PASSWORD:")
+    );
+
+    // Ingest with redact=true ensures secrets never reach disk
+    let dir = temp_store_dir("v10-redact");
+    let mut store = PageStore::open(&dir).unwrap();
+    let ing = store
+        .ingest_with_options(
+            sample,
+            "prod.log",
+            Some("log"),
+            &ctxpage_mcp::store::IngestOptions {
+                tags: &[],
+                redact: true,
+            },
+        )
+        .unwrap();
+    assert!(ing.redacted_secrets >= 7);
+    let stored = store.load_raw(&ing.page.id).unwrap();
+    assert!(!stored.contains("super_secret_token_99999"));
+    assert!(!stored.contains("UltraSecretPass!"));
+
+    // HAR summary includes p50/p95/p99 latency, MIME breakdown, and automatic URL query masking
+    let har = json!({
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "time": 25.0,
+                    "request": { "method": "GET", "url": "https://api.example.com/v1/me?access_token=topsecret123" },
+                    "response": { "status": 200, "content": { "size": 500, "mimeType": "application/json", "text": "{\"ok\":true}" } }
+                },
+                {
+                    "time": 420.0,
+                    "request": { "method": "GET", "url": "https://api.example.com/v1/fail?api_key=leakme999" },
+                    "response": { "status": 500, "content": { "size": 120, "mimeType": "text/html", "text": "err" } }
+                }
+            ]
+        }
+    })
+    .to_string();
+    let har_ing = store.ingest(&har, "trace.har", None).unwrap();
+    assert!(har_ing.page.summary.contains("Latency: p50="));
+    assert!(har_ing.page.summary.contains("Transfer by type:"));
+    assert!(!har_ing.page.summary.contains("topsecret123"));
+    assert!(!har_ing.page.summary.contains("leakme999"));
+    assert!(har_ing.page.summary.contains("[REDACTED:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v10_bm25_plus_rich_queries_tags_and_read_grep() {
+    let dir = temp_store_dir("v10-search");
+    let mut store = PageStore::open(&dir).unwrap();
+
+    let log_prod = concat!(
+        "2026-12-08T10:00:00Z INFO healthcheck ok authentication succeeded\n",
+        "2026-12-08T10:00:01Z ERROR upstream connection refused during authorization\n",
+        "2026-12-08T10:00:02Z WARN connection reset without refused marker\n"
+    );
+    let log_dev = "2026-12-08T10:00:00Z ERROR connection refused in dev sandbox\n";
+
+    let p_prod = store
+        .ingest_with_options(
+            log_prod,
+            "prod.log",
+            Some("log"),
+            &ctxpage_mcp::store::IngestOptions {
+                tags: &["Prod".to_string(), "checkout".to_string()],
+                redact: false,
+            },
+        )
+        .unwrap();
+    let _p_dev = store
+        .ingest_with_options(
+            log_dev,
+            "dev.log",
+            Some("log"),
+            &ctxpage_mcp::store::IngestOptions {
+                tags: &["dev".to_string()],
+                redact: false,
+            },
+        )
+        .unwrap();
+
+    // Tag filter restricts search to prod only
+    let tagged = store
+        .search_with_options(
+            "\"connection refused\"",
+            &ctxpage_mcp::store::SearchOptions {
+                tag: Some("prod"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].page_id, p_prod.page.id);
+    assert!(tagged[0].snippet.contains("connection refused"));
+
+    // Negation `-healthcheck` excludes the prod chunk (which contains healthcheck) and keeps dev
+    let negated = store
+        .search_with_options(
+            "\"connection refused\" -healthcheck",
+            &ctxpage_mcp::store::SearchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(negated.len(), 1);
+    assert_eq!(negated[0].label, "dev.log");
+
+    // Prefix wildcard `auth*` matches authentication/authorization
+    let prefix_hits = store
+        .search_with_options(
+            "auth*",
+            &ctxpage_mcp::store::SearchOptions {
+                page_id: Some(&p_prod.page.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!prefix_hits.is_empty());
+
+    // page_read with grep returns only matching numbered lines
+    let grepped = store
+        .read_page(
+            &p_prod.page.id,
+            &ReadOptions {
+                grep: Some("ERROR|WARN"),
+                max_tokens: 500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(grepped.content.contains("2: 2026-12-08T10:00:01Z ERROR"));
+    assert!(grepped.content.contains("3: 2026-12-08T10:00:02Z WARN"));
+    assert!(!grepped.content.contains("healthcheck"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v10_store_fsck_integrity_and_repair() {
+    let dir = temp_store_dir("v10-fsck");
+    let mut store = PageStore::open(&dir).unwrap();
+    let p1 = store.ingest("line one valid\n", "ok.txt", None).unwrap();
+    let p2 = store.ingest("line two broken\n", "bad.txt", None).unwrap();
+
+    // Clean store passes fsck
+    let ok_rep = store.fsck(false).unwrap();
+    assert!(ok_rep.is_healthy());
+    assert_eq!(ok_rep.ok_pages, 2);
+
+    // Corrupt p1's index, corrupt p2's payload, and drop an orphan file
+    std::fs::write(
+        dir.join("pages").join(format!("{}.idx.zlib", p1.page.id)),
+        b"corrupt",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("pages").join(format!("{}.zlib", p2.page.id)),
+        b"tampered",
+    )
+    .unwrap();
+    std::fs::write(dir.join("pages").join("orphan.tmp"), b"leftover").unwrap();
+
+    let bad_rep = store.fsck(false).unwrap();
+    assert!(!bad_rep.is_healthy());
+    assert_eq!(bad_rep.missing_or_corrupt_indices, vec![p1.page.id.clone()]);
+    assert_eq!(bad_rep.sha256_mismatches, vec![p2.page.id.clone()]);
+    assert_eq!(bad_rep.orphan_files, vec!["orphan.tmp".to_string()]);
+
+    // Repair rebuilds p1 index, drops p2 broken manifest entry, and deletes orphan
+    let fixed = store.fsck(true).unwrap();
+    assert_eq!(fixed.repaired_indices, 1);
+    assert_eq!(fixed.removed_broken_pages, 1);
+    assert_eq!(fixed.removed_orphans, 1);
+
+    let after = store.fsck(false).unwrap();
+    assert!(after.is_healthy());
+    assert_eq!(after.checked_pages, 1);
+    assert_eq!(after.ok_pages, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v10_parquet_logical_type_pdf_ascii85_and_new_agents() {
+    let dir = temp_store_dir("v10-inspect");
+    let fixture = temp_store_dir("v10-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+
+    // 1. PDF with /Filter /ASCIIHexDecode and /Filter [/ASCII85Decode /FlateDecode]
+    let hex_stream = "4254202F463120313220546620284865782050616765204F4B2920546A204554>";
+    let p2_plain = b"BT /F1 12 Tf (ASCII85 Flate Chain OK) Tj ET";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(p2_plain).unwrap();
+    let p2_zlib = enc.finish().unwrap();
+    // Pure-Rust ASCII85 encoder for test fixture
+    let mut a85 = String::new();
+    for chunk in p2_zlib.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let mut v = u32::from_be_bytes(buf);
+        let mut digits = [0u8; 5];
+        for d in (0..5).rev() {
+            digits[d] = (v % 85) as u8 + b'!';
+            v /= 85;
+        }
+        let emit = if chunk.len() == 4 { 5 } else { chunk.len() + 1 };
+        for &ch in &digits[..emit] {
+            a85.push(ch as char);
+        }
+    }
+    a85.push_str("~>");
+
+    let pdf = format!(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n2 0 obj\n<< /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex_stream}\nendstream\nendobj\n3 0 obj\n<< /Type /Page /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Filter [/ASCII85Decode /FlateDecode] /Length {} >>\nstream\n{a85}\nendstream\nendobj\n%%EOF\n",
+        hex_stream.len(),
+        a85.len()
+    );
+    let pdf_path = fixture.join("filters.pdf");
+    std::fs::write(&pdf_path, pdf.as_bytes()).unwrap();
+
+    let mut store = PageStore::open(&dir).unwrap();
+    let pdf_ing = store.ingest_file(&pdf_path, None, None).unwrap();
+    let pdf_raw = store.load_raw(&pdf_ing.page.id).unwrap();
+    assert!(pdf_raw.contains("Hex Page OK"), "{pdf_raw}");
+    assert!(pdf_raw.contains("ASCII85 Flate Chain OK"), "{pdf_raw}");
+
+    // 2. Setup & doctor for Windsurf and VS Code
+    let home = temp_store_dir("v10-agents-home");
+    std::fs::create_dir_all(home.join(".codeium").join("windsurf")).unwrap();
+    std::fs::create_dir_all(home.join(".vscode")).unwrap();
+
+    let reports = run_setup(&SetupOptions {
+        home: home.clone(),
+        binary_path: "/usr/local/bin/ctxpage-mcp".to_string(),
+        agents: vec![AgentKind::Windsurf, AgentKind::VsCode],
+        allow_exec: false,
+        with_hooks: false,
+        dry_run: false,
+        remove: false,
+        no_backup: false,
+    })
+    .unwrap();
+    assert_eq!(reports.len(), 2);
+
+    let ws_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".codeium/windsurf/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ws_cfg["mcpServers"]["ctxpage"]["command"],
+        "/usr/local/bin/ctxpage-mcp"
+    );
+
+    let vs_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".vscode/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(vs_cfg["servers"]["ctxpage"]["type"], "stdio");
+    assert_eq!(
+        vs_cfg["servers"]["ctxpage"]["command"],
+        "/usr/local/bin/ctxpage-mcp"
+    );
+
+    let doc = run_doctor(&home, &dir, "/usr/local/bin/ctxpage-mcp");
+    assert!(
+        doc.iter()
+            .any(|c| c.name == "Windsurf" && c.ok && c.detail.contains("registered"))
+    );
+    assert!(
+        doc.iter()
+            .any(|c| c.name == "VS Code" && c.ok && c.detail.contains("registered"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fixture);
+    let _ = std::fs::remove_dir_all(&home);
 }

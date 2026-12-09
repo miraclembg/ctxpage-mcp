@@ -3,7 +3,8 @@ use crate::checkpoint::{
     CheckpointUpdate, clear_checkpoint, list_checkpoints, load_checkpoint,
     render_checkpoint_markdown, save_checkpoint,
 };
-use crate::store::{PageStore, ReadOptions};
+use crate::store::{IngestOptions, PageStore, ReadOptions, SearchOptions};
+use crate::types::FormatKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -66,20 +67,7 @@ impl McpServer {
                 continue;
             }
 
-            let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-                Ok(req) => self.handle_request(req),
-                Err(err) => Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {err}"),
-                    }),
-                }),
-            };
-
-            if let Some(reply) = resp {
+            if let Some(reply) = self.handle_raw_json(trimmed) {
                 let encoded = serde_json::to_string(&reply)
                     .map_err(|e| format!("Failed to encode response: {e}"))?;
                 writeln!(writer, "{encoded}")
@@ -92,15 +80,60 @@ impl McpServer {
         Ok(())
     }
 
-    /// Process a single JSON-RPC message (exposed publicly for integration tests).
+    /// Process a single JSON-RPC 2.0 message or batch array (used by stdio, HTTP, and tests).
     pub fn handle_raw_json(&mut self, raw: &str) -> Option<Value> {
-        let req: JsonRpcRequest = match serde_json::from_str(raw) {
-            Ok(r) => r,
+        let parsed: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
             Err(err) => {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": null,
                     "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                }));
+            }
+        };
+
+        if let Some(batch) = parsed.as_array() {
+            if batch.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty JSON-RPC batch" }
+                }));
+            }
+            let mut replies = Vec::new();
+            for item in batch {
+                match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
+                    Ok(req) => {
+                        if let Some(resp) = self.handle_request(req)
+                            && let Ok(val) = serde_json::to_value(resp)
+                        {
+                            replies.push(val);
+                        }
+                    }
+                    Err(err) => {
+                        replies.push(json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": { "code": -32600, "message": format!("Invalid Request: {err}") }
+                        }));
+                    }
+                }
+            }
+            return if replies.is_empty() {
+                None
+            } else {
+                Some(Value::Array(replies))
+            };
+        }
+
+        let req: JsonRpcRequest = match serde_json::from_value(parsed) {
+            Ok(r) => r,
+            Err(err) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": format!("Invalid Request: {err}") }
                 }));
             }
         };
@@ -118,7 +151,10 @@ impl McpServer {
             "tools/list" => Ok(self.handle_tools_list()),
             "tools/call" => self.handle_tools_call(&req.params),
             "resources/list" => Ok(self.handle_resources_list()),
+            "resources/templates/list" => Ok(self.handle_resource_templates_list()),
             "resources/read" => self.handle_resources_read(&req.params),
+            "prompts/list" => Ok(self.handle_prompts_list()),
+            "prompts/get" => self.handle_prompts_get(&req.params),
             other => Err((-32601, format!("Method not found: {other}"))),
         };
 
@@ -148,13 +184,14 @@ impl McpServer {
             "protocolVersion": proto,
             "capabilities": {
                 "tools": { "listChanged": false },
-                "resources": { "subscribe": false, "listChanged": false }
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false }
             },
             "serverInfo": {
                 "name": "ctxpage-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "ctxpage-mcp keeps massive logs, JSON/JSONL, HAR traces, SQLite/Parquet/PDF files, diffs, and source files out of your context window. Use page_ingest or page_exec to store large outputs on disk, page_search (BM25/regex) to find exact lines, page_read (line range, tail_lines, or json_path) to inspect slices, and page_checkpoint to persist decisions and active files across context compaction."
+            "instructions": "ctxpage-mcp keeps massive logs, JSON/JSONL, HAR traces, SQLite/Parquet/PDF files, diffs, and source files out of your context window. Use page_ingest or page_exec to store large outputs on disk, page_search (BM25+ with \"phrases\", -exclude, prefix*, or regex) to find exact lines, page_read (line range, tail_lines, grep, or json_path) to inspect slices, and page_checkpoint to persist decisions and active files across context compaction."
         })
     }
 
@@ -162,35 +199,61 @@ impl McpServer {
         let mut tools = vec![
             json!({
                 "name": "page_ingest",
-                "description": "Store large text or a local file (plain text, .gz, .har, .sqlite/.db, .parquet, .pdf) in the compressed page store, index it for BM25/regex search, and return a compact (<1 KB) format-aware structural summary + page_id.",
+                "description": "Store large text or a local file (plain text, .gz, .har, .sqlite/.db, .parquet, .pdf) in the compressed page store, index it for BM25+/regex search, and return a compact (<1 KB) format-aware structural summary + page_id.",
+                "annotations": {
+                    "title": "Ingest Page",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "content": { "type": "string", "description": "Raw text content to ingest (mutually exclusive with file_path)." },
                         "file_path": { "type": "string", "description": "Local file path to ingest directly from disk (supports plain text, .gz, .har, .sqlite/.db, .parquet, .pdf)." },
                         "label": { "type": "string", "description": "Human-readable label (defaults to file_path or 'stdin')." },
-                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "har", "sqlite", "parquet", "pdf", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format hint; auto-detected if omitted." }
+                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "har", "sqlite", "parquet", "pdf", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format hint; auto-detected if omitted." },
+                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags for organizing and filtering stored pages (e.g. ['prod', 'checkout'])." },
+                        "redact": { "type": "boolean", "default": false, "description": "Mask high-confidence secrets (Bearer/API keys, JWTs, AWS/GitHub tokens, DB passwords, PEM keys) before persisting to disk." }
                     }
                 }
             }),
             json!({
                 "name": "page_search",
-                "description": "Search across one or all stored pages using fast BM25 ranking or regex, returning only high-signal snippets with exact line numbers.",
+                "description": "Search across one or all stored pages using BM25+ (supports \"exact phrase\", -exclude, prefix*) or regex, returning only high-signal snippets with exact line numbers.",
+                "annotations": {
+                    "title": "Search Pages",
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
                     "properties": {
-                        "query": { "type": "string", "description": "Search keywords (BM25) or regular expression (regex mode)." },
+                        "query": { "type": "string", "description": "Search keywords (BM25+: supports \"exact phrase\", -exclude, prefix*) or regular expression (regex mode)." },
                         "page_id": { "type": "string", "description": "Optional page_id to restrict search to a single page." },
+                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "har", "sqlite", "parquet", "pdf", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format filter across stored pages." },
+                        "tag": { "type": "string", "description": "Optional tag filter across stored pages." },
                         "mode": { "type": "string", "enum": ["bm25", "regex"], "default": "bm25" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
-                        "context_lines": { "type": "integer", "minimum": 0, "maximum": 15, "default": 3 }
+                        "context_lines": { "type": "integer", "minimum": 0, "maximum": 15, "default": 3 },
+                        "redact": { "type": "boolean", "default": false, "description": "Mask high-confidence secrets in returned snippets." }
                     }
                 }
             }),
             json!({
                 "name": "page_read",
-                "description": "Losslessly read an exact line range, tail lines, clean Markdown (for HTML pages), or JSON/JSONL path from a stored page, capped to a safe token budget.",
+                "description": "Losslessly read an exact line range, tail lines, regex-filtered lines (grep), clean Markdown (for HTML pages), or JSON/JSONL/HAR path from a stored page, capped to a safe token budget.",
+                "annotations": {
+                    "title": "Read Page Slice",
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "required": ["page_id"],
@@ -199,23 +262,42 @@ impl McpServer {
                         "start_line": { "type": "integer", "minimum": 1, "description": "1-based starting line number (default: 1)." },
                         "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line number (default: start_line + 79)." },
                         "tail_lines": { "type": "integer", "minimum": 1, "description": "Read the last N lines of the page (like `tail -n N`); overrides start_line/end_line." },
-                        "json_path": { "type": "string", "description": "Optional JSON/JSONL path query (e.g. 'items[0].error', 'users.*.email', or '[1].err')." },
+                        "grep": { "type": "string", "description": "Optional regex pattern to return only matching numbered lines within start_line..end_line (capped by max_tokens)." },
+                        "json_path": { "type": "string", "description": "Optional JSON/JSONL/HAR path query (e.g. 'items[0].error', 'log.entries[0].response.content.text', 'users.*.email')." },
                         "as_markdown": { "type": "boolean", "default": false, "description": "For HTML pages, convert raw HTML to clean Markdown before slicing lines." },
+                        "redact": { "type": "boolean", "default": false, "description": "Mask high-confidence secrets in returned content." },
                         "max_tokens": { "type": "integer", "minimum": 64, "maximum": 16000, "default": 1500 }
                     }
                 }
             }),
             json!({
                 "name": "page_list",
-                "description": "List all stored pages with IDs, labels, detected format, raw token counts, and compressed disk sizes.",
+                "description": "List stored pages with IDs, labels, detected format, tags, raw token counts, and compressed disk sizes.",
+                "annotations": {
+                    "title": "List Stored Pages",
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
-                    "properties": {}
+                    "properties": {
+                        "format": { "type": "string", "enum": ["log", "json", "jsonl", "har", "sqlite", "parquet", "pdf", "diff", "code", "markdown", "html", "csv", "text"], "description": "Optional format filter." },
+                        "tag": { "type": "string", "description": "Optional tag filter." }
+                    }
                 }
             }),
             json!({
                 "name": "page_stats",
                 "description": "Return session & store token-savings telemetry: raw vs delivered tokens, % context reduction, disk compression ratio, and estimated API cost saved.",
+                "annotations": {
+                    "title": "Page Store Statistics",
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -223,7 +305,14 @@ impl McpServer {
             }),
             json!({
                 "name": "page_delete",
-                "description": "Delete a specific stored page by page_id, or clear all pages with clear_all=true.",
+                "description": "Delete a specific stored page by page_id, or clear all stored pages with clear_all=true (session checkpoints are preserved).",
+                "annotations": {
+                    "title": "Delete Page",
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -235,6 +324,13 @@ impl McpServer {
             json!({
                 "name": "page_checkpoint",
                 "description": "Save, load, list, or clear disk-backed session checkpoints (goal, key decisions, active files, next steps, linked page IDs) so context survives compaction.",
+                "annotations": {
+                    "title": "Session Checkpoint",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -257,6 +353,13 @@ impl McpServer {
             tools.push(json!({
                 "name": "page_exec",
                 "description": "Run a local shell command and automatically page-out large stdout/stderr into the lossless page store, returning only exit code + compact structural summary + page_id so noisy test/build/log output never bloats context.",
+                "annotations": {
+                    "title": "Execute Command with Auto-Paging",
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
+                    "idempotentHint": false,
+                    "openWorldHint": true
+                },
                 "inputSchema": {
                     "type": "object",
                     "required": ["command"],
@@ -288,7 +391,7 @@ impl McpServer {
             "page_ingest" => self.tool_ingest(&args),
             "page_search" => self.tool_search(&args),
             "page_read" => self.tool_read(&args),
-            "page_list" => self.tool_list(),
+            "page_list" => self.tool_list(&args),
             "page_stats" => self.tool_stats(),
             "page_delete" => self.tool_delete(&args),
             "page_checkpoint" => self.tool_checkpoint(&args),
@@ -320,12 +423,29 @@ impl McpServer {
     fn tool_ingest(&mut self, args: &Value) -> Result<String, String> {
         let label_opt = args.get("label").and_then(Value::as_str);
         let format_hint = args.get("format").and_then(Value::as_str);
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let redact = args.get("redact").and_then(Value::as_bool).unwrap_or(false);
+        let opts = IngestOptions {
+            tags: &tags,
+            redact,
+        };
 
         let res = if let Some(path) = args.get("file_path").and_then(Value::as_str) {
-            self.store.ingest_file(path, label_opt, format_hint)?
+            self.store
+                .ingest_file_with_options(path, label_opt, format_hint, &opts)?
         } else if let Some(content) = args.get("content").and_then(Value::as_str) {
             let label = label_opt.unwrap_or("inline");
-            self.store.ingest(content, label, format_hint)?
+            self.store
+                .ingest_with_options(content, label, format_hint, &opts)?
         } else {
             return Err("Provide either 'content' or 'file_path'".to_string());
         };
@@ -335,8 +455,18 @@ impl McpServer {
         } else {
             "stored"
         };
+        let redact_note = if res.redacted_secrets > 0 {
+            format!("\nredacted_secrets: {}", res.redacted_secrets)
+        } else {
+            String::new()
+        };
+        let tags_note = if !res.page.tags.is_empty() {
+            format!("\ntags: {}", res.page.tags.join(", "))
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "page_id: {} ({status})\nraw_tokens: {} -> summary_tokens: {} ({:.2}% context saved)\ndisk: {} B raw -> {} B compressed\n\n{}",
+            "page_id: {} ({status})\nraw_tokens: {} -> summary_tokens: {} ({:.2}% context saved)\ndisk: {} B raw -> {} B compressed{redact_note}{tags_note}\n\n{}",
             res.page.id,
             res.page.raw_tokens,
             res.summary_tokens,
@@ -359,10 +489,25 @@ impl McpServer {
             .get("context_lines")
             .and_then(Value::as_u64)
             .unwrap_or(3) as usize;
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .and_then(FormatKind::parse_hint);
+        let tag = args.get("tag").and_then(Value::as_str);
+        let redact = args.get("redact").and_then(Value::as_bool).unwrap_or(false);
 
-        let hits = self
-            .store
-            .search(query, page_id, mode, limit, context_lines)?;
+        let hits = self.store.search_with_options(
+            query,
+            &SearchOptions {
+                page_id,
+                mode,
+                limit,
+                context_lines,
+                format,
+                tag,
+                redact,
+            },
+        )?;
 
         if hits.is_empty() {
             return Ok(format!(
@@ -408,10 +553,12 @@ impl McpServer {
             .and_then(Value::as_u64)
             .map(|n| n as usize);
         let json_path = args.get("json_path").and_then(Value::as_str);
+        let grep = args.get("grep").and_then(Value::as_str);
         let as_markdown = args
             .get("as_markdown")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let redact = args.get("redact").and_then(Value::as_bool).unwrap_or(false);
         let max_tokens = args
             .get("max_tokens")
             .and_then(Value::as_u64)
@@ -424,7 +571,9 @@ impl McpServer {
                 end_line,
                 tail_lines,
                 json_path,
+                grep,
                 as_markdown,
+                redact,
                 max_tokens,
             },
         )?;
@@ -450,16 +599,26 @@ impl McpServer {
         serde_json::to_value(self.store.telemetry()).unwrap_or_else(|_| json!({}))
     }
 
-    fn tool_list(&mut self) -> Result<String, String> {
+    fn tool_list(&mut self, args: &Value) -> Result<String, String> {
         self.store.refresh()?;
-        let pages = self.store.list_pages();
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .and_then(FormatKind::parse_hint);
+        let tag = args.get("tag").and_then(Value::as_str);
+        let pages = self.store.list_pages_filtered(format, tag);
         if pages.is_empty() {
-            return Ok("No pages stored yet.".to_string());
+            return Ok("No matching pages stored.".to_string());
         }
         let mut out = format!("Stored pages ({}):\n", pages.len());
         for p in pages {
+            let tag_str = if p.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" | tags=[{}]", p.tags.join(","))
+            };
             out.push_str(&format!(
-                "- {} | {} | format={} | lines={} | raw_tokens={} | disk={} B (raw {} B)\n",
+                "- {} | {} | format={} | lines={} | raw_tokens={} | disk={} B (raw {} B){tag_str}\n",
                 p.id,
                 p.label,
                 p.format.as_str(),
@@ -758,6 +917,138 @@ impl McpServer {
                 "mimeType": "text/plain",
                 "text": meta.summary
             }]
+        }))
+    }
+
+    fn handle_resource_templates_list(&self) -> Value {
+        json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "ctxpage://pages/{page_id}",
+                    "name": "Stored Page Summary",
+                    "description": "Structural summary for any stored page_id in ctxpage-mcp.",
+                    "mimeType": "text/plain"
+                },
+                {
+                    "uriTemplate": "ctxpage://checkpoints/{session}",
+                    "name": "Session Checkpoint",
+                    "description": "Disk-backed compaction checkpoint Markdown for a session name.",
+                    "mimeType": "text/markdown"
+                }
+            ]
+        })
+    }
+
+    fn handle_prompts_list(&self) -> Value {
+        json!({
+            "prompts": [
+                {
+                    "name": "investigate-log",
+                    "description": "Ingest a large log file (plain or .gz) with optional redaction, locate errors via BM25+/regex, and read only matching slices.",
+                    "arguments": [
+                        { "name": "file_path", "description": "Path to the log file to inspect", "required": true },
+                        { "name": "query", "description": "Optional initial error keyword or pattern", "required": false }
+                    ]
+                },
+                {
+                    "name": "analyze-har",
+                    "description": "Ingest a DevTools .har trace, review status/latency/schema summary, and inspect failing entries via json_path.",
+                    "arguments": [
+                        { "name": "file_path", "description": "Path to the .har network archive", "required": true }
+                    ]
+                },
+                {
+                    "name": "inspect-database",
+                    "description": "Inspect a SQLite 3 (.sqlite/.db) or Apache Parquet (.parquet) file without loading external tools.",
+                    "arguments": [
+                        { "name": "file_path", "description": "Path to the .sqlite/.db or .parquet file", "required": true }
+                    ]
+                },
+                {
+                    "name": "resume-checkpoint",
+                    "description": "Load saved session checkpoint memory and list active stored pages after context compaction.",
+                    "arguments": [
+                        { "name": "session", "description": "Session name (defaults to 'default')", "required": false }
+                    ]
+                }
+            ]
+        })
+    }
+
+    fn handle_prompts_get(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "Missing prompt 'name'".to_string()))?;
+        let args = params.get("arguments").unwrap_or(&Value::Null);
+
+        let (description, text) = match name {
+            "investigate-log" => {
+                let file_path = args
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (-32602, "Missing required argument 'file_path'".to_string()))?;
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ERROR OR FATAL OR panic");
+                (
+                    "Investigate a large log file via ctxpage-mcp without flooding context.",
+                    format!(
+                        "1. Call `page_ingest(file_path=\"{file_path}\", redact=true)` to store and summarize the log.\n2. Inspect the top deduplicated error clusters in the returned summary.\n3. Call `page_search(query=\"{query}\", page_id=<id>, mode=\"bm25\")` or `page_read(page_id=<id>, grep=\"ERROR|WARN\")` to pull only the relevant lines.\n4. Save key findings via `page_checkpoint(action=\"save\", ...)`."
+                    ),
+                )
+            }
+            "analyze-har" => {
+                let file_path = args
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (-32602, "Missing required argument 'file_path'".to_string()))?;
+                (
+                    "Analyze a DevTools HAR trace for failed requests, latency spikes, and API payload schemas.",
+                    format!(
+                        "1. Call `page_ingest(file_path=\"{file_path}\", redact=true)` to compute status buckets, p50/p95/p99 latency, failed `entries[i]`, slowest requests, and deduplicated JSON API schemas.\n2. For any failing `entries[i]`, call `page_read(page_id=<id>, json_path=\"log.entries[i].response.content.text\", redact=true)` to inspect the exact response payload."
+                    ),
+                )
+            }
+            "inspect-database" => {
+                let file_path = args
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (-32602, "Missing required argument 'file_path'".to_string()))?;
+                (
+                    "Inspect SQLite or Parquet schema and storage stats in pure Rust.",
+                    format!(
+                        "1. Call `page_ingest(file_path=\"{file_path}\")` to extract the schema, row counts, sample rows (SQLite) or column codecs/stats (Parquet).\n2. Use `page_search` or `page_read` on the returned `page_id` to inspect specific tables, columns, or row groups."
+                    ),
+                )
+            }
+            "resume-checkpoint" => {
+                let session = args
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                (
+                    "Restore saved session state after context compaction.",
+                    format!(
+                        "1. Call `page_checkpoint(action=\"load\", session=\"{session}\")` to restore goal, decisions, active files, next steps, and linked pages.\n2. Call `page_list()` to confirm which stored pages remain available for `page_search` / `page_read`."
+                    ),
+                )
+            }
+            other => return Err((-32602, format!("Unknown prompt: {other}"))),
+        };
+
+        Ok(json!({
+            "description": description,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": text
+                    }
+                }
+            ]
         }))
     }
 }

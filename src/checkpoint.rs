@@ -6,8 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LIST_ITEMS: usize = 64;
 
+fn default_schema_version() -> u32 {
+    crate::types::SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionCheckpoint {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub session: String,
     pub updated_unix_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +131,7 @@ pub fn save_checkpoint(
         }
     };
 
+    cp.schema_version = crate::types::SCHEMA_VERSION;
     cp.session = session;
     cp.updated_unix_ms = now_unix_ms();
 

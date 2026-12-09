@@ -907,6 +907,7 @@ struct ParquetSchemaElement {
     converted_type: Option<i32>,
     scale: Option<i32>,
     precision: Option<i32>,
+    logical_type: Option<String>,
 }
 
 #[derive(Default)]
@@ -916,6 +917,7 @@ struct ParquetColumnChunkMeta {
     total_uncompressed_size: i64,
     total_compressed_size: i64,
     null_count: Option<i64>,
+    distinct_count: Option<i64>,
 }
 
 #[derive(Default)]
@@ -1060,7 +1062,9 @@ fn inspect_parquet(
                 if let Some(len) = elem.type_length {
                     extra.push(format!("len={len}"));
                 }
-                if let Some(ct) = elem.converted_type {
+                if let Some(ref lt) = elem.logical_type {
+                    extra.push(lt.clone());
+                } else if let Some(ct) = elem.converted_type {
                     extra.push(parquet_converted_type_name(ct).to_string());
                 }
                 if let (Some(p), Some(s)) = (elem.precision, elem.scale) {
@@ -1072,7 +1076,15 @@ fn inspect_parquet(
                     format!("{base} ({})", extra.join(", "))
                 }
             }
-            None => format!("GROUP (children={})", elem.num_children.unwrap_or(0)),
+            None => {
+                let mut group_str = format!("GROUP (children={})", elem.num_children.unwrap_or(0));
+                if let Some(ref lt) = elem.logical_type {
+                    group_str.push_str(&format!(", {lt}"));
+                } else if let Some(ct) = elem.converted_type {
+                    group_str.push_str(&format!(", {}", parquet_converted_type_name(ct)));
+                }
+                group_str
+            }
         };
         out.push_str(&format!("{indent}- {} : {ty} [{rep}]\n", elem.name));
 
@@ -1089,18 +1101,32 @@ fn inspect_parquet(
         }
     }
 
+    #[derive(Default)]
+    struct ParquetColAgg {
+        codec: i32,
+        uncompressed: i64,
+        compressed: i64,
+        null_count: Option<i64>,
+        distinct_count: Option<i64>,
+    }
+
     // Aggregate per-column storage stats across row groups
-    // path -> (codec, uncompressed, compressed, null_count_sum)
-    let mut col_stats: BTreeMap<String, (i32, i64, i64, Option<i64>)> = BTreeMap::new();
+    let mut col_stats: BTreeMap<String, ParquetColAgg> = BTreeMap::new();
     for rg in &meta.row_groups {
         for c in &rg.columns {
             let slot = col_stats
                 .entry(c.path.clone())
-                .or_insert((c.codec, 0, 0, None));
-            slot.1 = slot.1.saturating_add(c.total_uncompressed_size);
-            slot.2 = slot.2.saturating_add(c.total_compressed_size);
+                .or_insert_with(|| ParquetColAgg {
+                    codec: c.codec,
+                    ..Default::default()
+                });
+            slot.uncompressed = slot.uncompressed.saturating_add(c.total_uncompressed_size);
+            slot.compressed = slot.compressed.saturating_add(c.total_compressed_size);
             if let Some(nc) = c.null_count {
-                slot.3 = Some(slot.3.unwrap_or(0).saturating_add(nc));
+                slot.null_count = Some(slot.null_count.unwrap_or(0).saturating_add(nc));
+            }
+            if let Some(dc) = c.distinct_count {
+                slot.distinct_count = Some(slot.distinct_count.map_or(dc, |prev| prev.max(dc)));
             }
         }
     }
@@ -1110,19 +1136,25 @@ fn inspect_parquet(
             "\n## Column storage ({} columns)\n",
             col_stats.len()
         ));
-        for (col_path, (codec, uncomp, comp, nulls)) in col_stats {
-            let ratio = if comp > 0 {
-                uncomp as f64 / comp as f64
+        for (col_path, agg) in col_stats {
+            let ratio = if agg.compressed > 0 {
+                agg.uncompressed as f64 / agg.compressed as f64
             } else {
                 1.0
             };
-            let null_str = match nulls {
+            let null_str = match agg.null_count {
                 Some(n) => format!(", nulls={n}"),
                 None => String::new(),
             };
+            let distinct_str = match agg.distinct_count {
+                Some(d) => format!(", distinct={d}"),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "- {col_path}: codec={}, raw={uncomp} B -> compressed={comp} B ({ratio:.2}x){null_str}\n",
-                parquet_codec_name(codec)
+                "- {col_path}: codec={}, raw={} B -> compressed={} B ({ratio:.2}x){null_str}{distinct_str}\n",
+                parquet_codec_name(agg.codec),
+                agg.uncompressed,
+                agg.compressed
             ));
         }
     }
@@ -1202,10 +1234,41 @@ fn parse_parquet_schema_element(r: &mut ThriftReader<'_>) -> Result<ParquetSchem
             (6, 5) => elem.converted_type = Some(r.read_zigzag_i32()?),
             (7, 5) => elem.scale = Some(r.read_zigzag_i32()?),
             (8, 5) => elem.precision = Some(r.read_zigzag_i32()?),
+            (10, 12) => elem.logical_type = parse_parquet_logical_type(r)?,
             _ => r.skip_value(ftype, 0)?,
         }
     }
     Ok(elem)
+}
+
+/// Decode Parquet 2.x `LogicalType` Thrift union (field 10 of `SchemaElement`).
+fn parse_parquet_logical_type(r: &mut ThriftReader<'_>) -> Result<Option<String>, String> {
+    let mut label = None;
+    let mut last_id = 0i16;
+    while let Some((fid, ftype)) = r.read_field_header(&mut last_id)? {
+        let name = match fid {
+            1 => "STRING",
+            2 => "MAP",
+            3 => "LIST",
+            4 => "ENUM",
+            5 => "DECIMAL",
+            6 => "DATE",
+            7 => "TIME",
+            8 => "TIMESTAMP",
+            10 => "INT",
+            11 => "UNKNOWN",
+            12 => "JSON",
+            13 => "BSON",
+            14 => "UUID",
+            15 => "FLOAT16",
+            _ => "LOGICAL",
+        };
+        if label.is_none() {
+            label = Some(name.to_string());
+        }
+        r.skip_value(ftype, 0)?;
+    }
+    Ok(label)
 }
 
 fn parse_parquet_row_group(r: &mut ThriftReader<'_>) -> Result<ParquetRowGroup, String> {
@@ -1246,7 +1309,7 @@ fn parse_parquet_column_meta(r: &mut ThriftReader<'_>) -> Result<ParquetColumnCh
         match (fid, ftype) {
             (3, 9) => {
                 let (len, _) = r.read_list_header()?;
-                let mut parts = Vec::with_capacity(len);
+                let mut parts = Vec::with_capacity(len.min(1024));
                 for _ in 0..len {
                     parts.push(r.read_string()?);
                 }
@@ -1255,23 +1318,31 @@ fn parse_parquet_column_meta(r: &mut ThriftReader<'_>) -> Result<ParquetColumnCh
             (4, 5) => col.codec = r.read_zigzag_i32()?,
             (6, 6) => col.total_uncompressed_size = r.read_zigzag_i64()?,
             (7, 6) => col.total_compressed_size = r.read_zigzag_i64()?,
-            (12, 12) => col.null_count = parse_parquet_statistics_nulls(r)?,
+            (12, 12) => {
+                let (nulls, distinct) = parse_parquet_statistics(r)?;
+                col.null_count = nulls;
+                col.distinct_count = distinct;
+            }
             _ => r.skip_value(ftype, 0)?,
         }
     }
     Ok(col)
 }
 
-fn parse_parquet_statistics_nulls(r: &mut ThriftReader<'_>) -> Result<Option<i64>, String> {
+fn parse_parquet_statistics(
+    r: &mut ThriftReader<'_>,
+) -> Result<(Option<i64>, Option<i64>), String> {
     let mut null_count = None;
+    let mut distinct_count = None;
     let mut last_id = 0i16;
     while let Some((fid, ftype)) = r.read_field_header(&mut last_id)? {
         match (fid, ftype) {
             (3, 6) => null_count = Some(r.read_zigzag_i64()?),
+            (4, 6) => distinct_count = Some(r.read_zigzag_i64()?),
             _ => r.skip_value(ftype, 0)?,
         }
     }
-    Ok(null_count)
+    Ok((null_count, distinct_count))
 }
 
 fn parse_parquet_kv(r: &mut ThriftReader<'_>) -> Result<(String, String), String> {
@@ -1638,25 +1709,8 @@ fn parse_pdf_objects(raw: &[u8], max_decompressed_total: usize) -> HashMap<u32, 
                 raw_stream = &raw_stream[..raw_stream.len() - 1];
             }
             let dict_str = String::from_utf8_lossy(dict_part).into_owned();
-            let decoded = if dict_str.contains("/FlateDecode") {
-                if decompressed_budget == 0 {
-                    None
-                } else {
-                    let mut dec = ZlibDecoder::new(raw_stream).take(decompressed_budget as u64);
-                    let mut buf = Vec::new();
-                    if dec.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                        decompressed_budget = decompressed_budget.saturating_sub(buf.len());
-                        Some(buf)
-                    } else {
-                        None
-                    }
-                }
-            } else if dict_str.contains("/Filter") {
-                // Skip non-Flate binary filters (e.g. /DCTDecode JPEG, /JPXDecode, /CCITTFaxDecode).
-                None
-            } else {
-                Some(raw_stream.to_vec())
-            };
+            let decoded =
+                decode_pdf_stream_filters(&dict_str, raw_stream, &mut decompressed_budget);
             (dict_str, decoded, endobj_abs)
         } else {
             let dict_str = String::from_utf8_lossy(&tail[..first_endobj]).into_owned();
@@ -1673,6 +1727,191 @@ fn parse_pdf_objects(raw: &[u8], max_decompressed_total: usize) -> HashMap<u32, 
         );
     }
     out
+}
+
+fn extract_pdf_filters(dict: &str) -> Vec<&str> {
+    let Some(idx) = dict.find("/Filter") else {
+        return Vec::new();
+    };
+    let rest = dict[idx + 7..].trim_start();
+    let slice = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let end = after_bracket.find(']').unwrap_or(after_bracket.len());
+        &after_bracket[..end]
+    } else {
+        let end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace() || c == '>' || c == '/' && !rest.starts_with('/')
+            })
+            .unwrap_or(rest.len());
+        // Single `/Filter /Name`
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            let name_len = after_slash
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(after_slash.len());
+            return vec![&after_slash[..name_len]];
+        }
+        &rest[..end]
+    };
+
+    let mut filters = Vec::new();
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end > start {
+                filters.push(&slice[start..end]);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    filters
+}
+
+fn decode_pdf_stream_filters(
+    dict: &str,
+    raw_stream: &[u8],
+    decompressed_budget: &mut usize,
+) -> Option<Vec<u8>> {
+    let filters = extract_pdf_filters(dict);
+    if filters.is_empty() {
+        if raw_stream.len() > *decompressed_budget {
+            return None;
+        }
+        *decompressed_budget = decompressed_budget.saturating_sub(raw_stream.len());
+        return Some(raw_stream.to_vec());
+    }
+
+    let mut cur = raw_stream.to_vec();
+    for filter in filters {
+        match filter {
+            "FlateDecode" | "Fl" => {
+                if *decompressed_budget == 0 {
+                    return None;
+                }
+                let mut dec = ZlibDecoder::new(cur.as_slice()).take(*decompressed_budget as u64);
+                let mut buf = Vec::new();
+                if dec.read_to_end(&mut buf).is_err() || buf.is_empty() {
+                    return None;
+                }
+                *decompressed_budget = decompressed_budget.saturating_sub(buf.len());
+                cur = buf;
+            }
+            "ASCIIHexDecode" | "AHx" => {
+                cur = decode_pdf_ascii_hex(&cur, *decompressed_budget)?;
+                *decompressed_budget = decompressed_budget.saturating_sub(cur.len());
+            }
+            "ASCII85Decode" | "A85" => {
+                cur = decode_pdf_ascii85(&cur, *decompressed_budget)?;
+                *decompressed_budget = decompressed_budget.saturating_sub(cur.len());
+            }
+            _ => {
+                // Skip non-text binary filters (/DCTDecode JPEG, /JPXDecode, /CCITTFaxDecode, etc.).
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+fn decode_pdf_ascii_hex(data: &[u8], budget: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut hi: Option<u8> = None;
+    for &b in data {
+        if b == b'>' {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() {
+            return None;
+        }
+        let nib = hex_nibble(b);
+        if let Some(h) = hi.take() {
+            if out.len() >= budget {
+                return None;
+            }
+            out.push((h << 4) | nib);
+        } else {
+            hi = Some(nib);
+        }
+    }
+    if let Some(h) = hi {
+        if out.len() >= budget {
+            return None;
+        }
+        out.push(h << 4);
+    }
+    Some(out)
+}
+
+fn decode_pdf_ascii85(data: &[u8], budget: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut group = [0u32; 5];
+    let mut count = 0usize;
+    let mut i = 0usize;
+
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'~' {
+            break;
+        }
+        if b == b'z' && count == 0 {
+            if out.len() + 4 > budget {
+                return None;
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&b) {
+            return None;
+        }
+        group[count] = (b - b'!') as u32;
+        count += 1;
+        if count == 5 {
+            let mut val: u64 = 0;
+            for g in group {
+                val = val * 85 + g as u64;
+            }
+            if val > u32::MAX as u64 || out.len() + 4 > budget {
+                return None;
+            }
+            out.extend_from_slice(&(val as u32).to_be_bytes());
+            count = 0;
+        }
+    }
+
+    if count >= 2 {
+        let mut val: u64 = 0;
+        for slot in group.iter().take(count) {
+            val = val * 85 + *slot as u64;
+        }
+        for _ in count..5 {
+            val = val * 85 + 84;
+        }
+        if val > u32::MAX as u64 {
+            return None;
+        }
+        let bytes = (val as u32).to_be_bytes();
+        let emit = count - 1;
+        if out.len() + emit > budget {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..emit]);
+    }
+
+    Some(out)
 }
 
 fn find_next_pdf_obj(raw: &[u8], start: usize) -> Option<(u32, usize)> {

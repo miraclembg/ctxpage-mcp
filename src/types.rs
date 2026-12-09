@@ -57,6 +57,8 @@ impl FormatKind {
     }
 }
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageMeta {
     pub id: String,
@@ -70,6 +72,8 @@ pub struct PageMeta {
     pub chunk_count: usize,
     pub created_unix_ms: u128,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +82,30 @@ pub struct IngestResult {
     pub deduplicated: bool,
     pub summary_tokens: usize,
     pub reduction_pct: f64,
+    #[serde(default)]
+    pub redacted_secrets: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FsckReport {
+    pub checked_pages: usize,
+    pub ok_pages: usize,
+    pub missing_payloads: Vec<String>,
+    pub sha256_mismatches: Vec<String>,
+    pub missing_or_corrupt_indices: Vec<String>,
+    pub orphan_files: Vec<String>,
+    pub repaired_indices: usize,
+    pub removed_broken_pages: usize,
+    pub removed_orphans: usize,
+}
+
+impl FsckReport {
+    pub fn is_healthy(&self) -> bool {
+        self.missing_payloads.is_empty()
+            && self.sha256_mismatches.is_empty()
+            && self.missing_or_corrupt_indices.is_empty()
+            && self.orphan_files.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

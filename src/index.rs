@@ -84,7 +84,78 @@ impl PageIndex {
     }
 }
 
-/// BM25 search across one or more per-page indices. Returns `(ChunkRecord, score)` sorted descending.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedQuery {
+    pub positive_terms: Vec<String>,
+    pub prefix_terms: Vec<String>,
+    pub excluded_terms: Vec<String>,
+    pub phrases: Vec<String>,
+}
+
+/// Parse BM25 search query supporting `"exact phrase"`, `-exclude`, and `prefix*`.
+pub fn parse_search_query(query: &str) -> ParsedQuery {
+    let mut parsed = ParsedQuery::default();
+    let chars: Vec<char> = query.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+
+        if chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            let trimmed = phrase.trim();
+            if !trimmed.is_empty() {
+                parsed.phrases.push(trimmed.to_ascii_lowercase());
+                parsed.positive_terms.extend(tokenize_terms(trimmed));
+            }
+            continue;
+        }
+
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let raw_tok: String = chars[start..i].iter().collect();
+
+        if let Some(neg) = raw_tok.strip_prefix('-')
+            && neg.chars().next().is_some_and(char::is_alphanumeric)
+        {
+            parsed.excluded_terms.extend(tokenize_terms(neg));
+            continue;
+        }
+
+        if let Some(stem) = raw_tok.strip_suffix('*')
+            && !stem.is_empty()
+        {
+            let lowered = stem.to_ascii_lowercase();
+            let clean: String = lowered.chars().filter(|c| c.is_alphanumeric()).collect();
+            if clean.chars().count() >= 2 {
+                parsed.prefix_terms.push(clean);
+                continue;
+            }
+        }
+
+        parsed.positive_terms.extend(tokenize_terms(&raw_tok));
+    }
+
+    parsed
+}
+
+/// BM25+ search across one or more per-page indices, supporting `"exact phrase"`,
+/// `-exclude`, and `prefix*`. Returns `(ChunkRecord, score)` sorted descending.
 pub fn search_page_indices(
     pages: &[&PageIndex],
     query: &str,
@@ -97,8 +168,8 @@ pub fn search_page_indices(
     if total_chunks == 0 {
         return Vec::new();
     }
-    let q_terms = tokenize_terms(query);
-    if q_terms.is_empty() {
+    let parsed = parse_search_query(query);
+    if parsed.positive_terms.is_empty() && parsed.prefix_terms.is_empty() {
         return Vec::new();
     }
 
@@ -107,11 +178,41 @@ pub fn search_page_indices(
     let avg_dl = (total_tokens as f64 / n_docs).max(1.0);
     let k1 = 1.5_f64;
     let b = 0.75_f64;
+    let bm25_plus_delta = 0.5_f64;
+
+    // Expand prefix* terms deterministically (bounded per prefix to keep latency predictable).
+    let mut expanded_terms: Vec<String> = parsed.positive_terms;
+    for prefix in &parsed.prefix_terms {
+        let mut matched: Vec<String> = Vec::new();
+        for page in pages {
+            for term in page.postings.keys() {
+                if term.starts_with(prefix.as_str()) {
+                    matched.push(term.clone());
+                }
+            }
+        }
+        matched.sort();
+        matched.dedup();
+        expanded_terms.extend(matched.into_iter().take(32));
+    }
+
+    // Identify excluded chunks if `-term` negation was requested.
+    let mut excluded_chunks: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for ex in &parsed.excluded_terms {
+        for (page_idx, page) in pages.iter().enumerate() {
+            if let Some(posting) = page.postings.get(ex) {
+                for &(chunk_idx, _) in posting {
+                    excluded_chunks.insert((page_idx, chunk_idx));
+                }
+            }
+        }
+    }
 
     let mut scores: HashMap<(usize, usize), f64> = HashMap::new();
     let mut seen_terms: HashMap<String, ()> = HashMap::new();
 
-    for term in q_terms {
+    for term in expanded_terms {
         if seen_terms.insert(term.clone(), ()).is_some() {
             continue;
         }
@@ -130,13 +231,16 @@ pub fn search_page_indices(
                 continue;
             };
             for &(chunk_idx, freq) in posting {
+                if excluded_chunks.contains(&(page_idx, chunk_idx)) {
+                    continue;
+                }
                 let Some(chunk) = page.chunks.get(chunk_idx) else {
                     continue;
                 };
                 let tf = freq as f64;
                 let dl = chunk.token_len as f64;
                 let denom = tf + k1 * (1.0 - b + b * (dl / avg_dl));
-                let delta = idf * ((tf * (k1 + 1.0)) / denom);
+                let delta = idf * (((tf * (k1 + 1.0)) / denom) + bm25_plus_delta);
                 *scores.entry((page_idx, chunk_idx)).or_insert(0.0) += delta;
             }
         }

@@ -1,13 +1,17 @@
 use crate::analyzer::{detect_format, estimate_tokens, query_json_path, summarize_content};
-use crate::index::{Bm25Index, PageIndex, search_page_indices};
-use crate::types::{IngestResult, PageMeta, ReadSlice, SavingsTelemetry, SearchHit};
+use crate::index::{Bm25Index, PageIndex, parse_search_query, search_page_indices};
+use crate::redact::redact_text;
+use crate::types::{
+    FormatKind, FsckReport, IngestResult, PageMeta, ReadSlice, SCHEMA_VERSION, SavingsTelemetry,
+    SearchHit,
+};
 use flate2::Compression;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +25,14 @@ pub const DEFAULT_MAX_INGEST_BYTES: usize = 64 * 1024 * 1024;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_OWNER_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoreManifest {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
     pages: BTreeMap<String, PageMeta>,
     total_ingested_pages: usize,
     total_raw_tokens_ever: usize,
@@ -34,6 +44,7 @@ pub struct StoreLimits {
     pub max_ingest_bytes: usize,
     pub auto_gc_max_bytes: Option<u64>,
     pub auto_gc_ttl: Option<Duration>,
+    pub redact_secrets: bool,
 }
 
 impl Default for StoreLimits {
@@ -42,6 +53,38 @@ impl Default for StoreLimits {
             max_ingest_bytes: DEFAULT_MAX_INGEST_BYTES,
             auto_gc_max_bytes: None,
             auto_gc_ttl: None,
+            redact_secrets: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IngestOptions<'a> {
+    pub tags: &'a [String],
+    pub redact: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions<'a> {
+    pub page_id: Option<&'a str>,
+    pub mode: &'a str,
+    pub limit: usize,
+    pub context_lines: usize,
+    pub format: Option<FormatKind>,
+    pub tag: Option<&'a str>,
+    pub redact: bool,
+}
+
+impl Default for SearchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            page_id: None,
+            mode: "bm25",
+            limit: 5,
+            context_lines: 3,
+            format: None,
+            tag: None,
+            redact: false,
         }
     }
 }
@@ -52,7 +95,9 @@ pub struct ReadOptions<'a> {
     pub end_line: Option<usize>,
     pub tail_lines: Option<usize>,
     pub json_path: Option<&'a str>,
+    pub grep: Option<&'a str>,
     pub as_markdown: bool,
+    pub redact: bool,
     pub max_tokens: usize,
 }
 
@@ -283,6 +328,16 @@ impl PageStore {
         label: &str,
         format_hint: Option<&str>,
     ) -> Result<IngestResult, String> {
+        self.ingest_with_options(content, label, format_hint, &IngestOptions::default())
+    }
+
+    pub fn ingest_with_options(
+        &mut self,
+        content: &str,
+        label: &str,
+        format_hint: Option<&str>,
+        opts: &IngestOptions<'_>,
+    ) -> Result<IngestResult, String> {
         if content.len() > self.limits.max_ingest_bytes {
             return Err(format!(
                 "Input '{label}' ({} bytes) exceeds max ingest limit of {} bytes (override with --max-ingest-mb or CTXPAGE_MAX_INGEST_MB)",
@@ -291,37 +346,53 @@ impl PageStore {
             ));
         }
 
-        let sha = sha256_hex(content.as_bytes());
+        let (effective_owned, redacted_secrets) = if opts.redact || self.limits.redact_secrets {
+            let rep = redact_text(content);
+            (Some(rep.text), rep.redactions)
+        } else {
+            (None, 0)
+        };
+        let effective = effective_owned.as_deref().unwrap_or(content);
+        let clean_tags = normalize_tags(opts.tags);
+
+        let sha = sha256_hex(effective.as_bytes());
         let id = format!("pg_{}", &sha[..12]);
 
         // Fast-path dedup check before compressing, verified again under manifest.lock.
         if self.manifest.pages.contains_key(&id) {
             let _lock = ManifestLock::acquire(&self.root)?;
             self.manifest = read_manifest(&self.root)?;
-            if let Some(existing) = self.manifest.pages.get(&id).cloned() {
-                let summary_tokens = estimate_tokens(&existing.summary);
-                let reduction_pct = compute_reduction_pct(existing.raw_tokens, summary_tokens);
+            if let Some(existing) = self.manifest.pages.get_mut(&id) {
+                for t in &clean_tags {
+                    if !existing.tags.contains(t) && existing.tags.len() < 16 {
+                        existing.tags.push(t.clone());
+                    }
+                }
+                let page_clone = existing.clone();
+                let summary_tokens = estimate_tokens(&page_clone.summary);
+                let reduction_pct = compute_reduction_pct(page_clone.raw_tokens, summary_tokens);
                 self.manifest.total_delivered_tokens_ever += summary_tokens;
                 self.persist_manifest_locked()?;
                 return Ok(IngestResult {
-                    page: existing,
+                    page: page_clone,
                     deduplicated: true,
                     summary_tokens,
                     reduction_pct,
+                    redacted_secrets,
                 });
             }
         }
 
-        let format = detect_format(content, label, format_hint);
-        let raw_bytes = content.len();
-        let raw_tokens = estimate_tokens(content);
-        let line_count = content.lines().count();
-        let summary = summarize_content(content, format, label);
+        let format = detect_format(effective, label, format_hint);
+        let raw_bytes = effective.len();
+        let raw_tokens = estimate_tokens(effective);
+        let line_count = effective.lines().count();
+        let summary = summarize_content(effective, format, label);
         let summary_tokens = estimate_tokens(&summary);
 
-        let compressed = compress_zlib(content.as_bytes())?;
+        let compressed = compress_zlib(effective.as_bytes())?;
         let compressed_bytes = compressed.len();
-        let page_index = PageIndex::build(&id, content);
+        let page_index = PageIndex::build(&id, effective);
         let chunk_count = page_index.chunks.len();
         let idx_json = serde_json::to_vec(&page_index)
             .map_err(|e| format!("Failed to serialize page index {id}: {e}"))?;
@@ -345,22 +416,30 @@ impl PageStore {
             chunk_count,
             created_unix_ms,
             summary,
+            tags: clean_tags.clone(),
         };
 
         let result = {
             let _lock = ManifestLock::acquire(&self.root)?;
             self.manifest = read_manifest(&self.root)?;
-            if let Some(existing) = self.manifest.pages.get(&id).cloned() {
-                let existing_summary_tokens = estimate_tokens(&existing.summary);
+            if let Some(existing) = self.manifest.pages.get_mut(&id) {
+                for t in &clean_tags {
+                    if !existing.tags.contains(t) && existing.tags.len() < 16 {
+                        existing.tags.push(t.clone());
+                    }
+                }
+                let existing_clone = existing.clone();
+                let existing_summary_tokens = estimate_tokens(&existing_clone.summary);
                 let reduction_pct =
-                    compute_reduction_pct(existing.raw_tokens, existing_summary_tokens);
+                    compute_reduction_pct(existing_clone.raw_tokens, existing_summary_tokens);
                 self.manifest.total_delivered_tokens_ever += existing_summary_tokens;
                 self.persist_manifest_locked()?;
                 IngestResult {
-                    page: existing,
+                    page: existing_clone,
                     deduplicated: true,
                     summary_tokens: existing_summary_tokens,
                     reduction_pct,
+                    redacted_secrets,
                 }
             } else {
                 self.manifest.pages.insert(id.clone(), meta.clone());
@@ -374,6 +453,7 @@ impl PageStore {
                     deduplicated: false,
                     summary_tokens,
                     reduction_pct,
+                    redacted_secrets,
                 }
             }
         };
@@ -402,6 +482,16 @@ impl PageStore {
         label: Option<&str>,
         format_hint: Option<&str>,
     ) -> Result<IngestResult, String> {
+        self.ingest_file_with_options(file_path, label, format_hint, &IngestOptions::default())
+    }
+
+    pub fn ingest_file_with_options(
+        &mut self,
+        file_path: impl AsRef<Path>,
+        label: Option<&str>,
+        format_hint: Option<&str>,
+        opts: &IngestOptions<'_>,
+    ) -> Result<IngestResult, String> {
         let path = file_path.as_ref();
         let derived_label = label
             .map(ToString::to_string)
@@ -410,14 +500,41 @@ impl PageStore {
             crate::inspect::try_inspect_binary_file(path, self.limits.max_ingest_bytes)?
         {
             let effective_hint = format_hint.or(Some(inspected.format.as_str()));
-            return self.ingest(&inspected.text, &derived_label, effective_hint);
+            return self.ingest_with_options(&inspected.text, &derived_label, effective_hint, opts);
         }
         let content = read_text_file_bounded(path, self.limits.max_ingest_bytes)?;
-        self.ingest(&content, &derived_label, format_hint)
+        self.ingest_with_options(&content, &derived_label, format_hint, opts)
     }
 
     pub fn list_pages(&self) -> Vec<PageMeta> {
         self.manifest.pages.values().cloned().collect()
+    }
+
+    pub fn list_pages_filtered(
+        &self,
+        format: Option<FormatKind>,
+        tag: Option<&str>,
+    ) -> Vec<PageMeta> {
+        let tag_lower = tag.map(|t| t.trim().to_ascii_lowercase());
+        self.manifest
+            .pages
+            .values()
+            .filter(|p| {
+                if let Some(fmt) = format
+                    && p.format != fmt
+                {
+                    return false;
+                }
+                if let Some(ref wanted_tag) = tag_lower
+                    && !wanted_tag.is_empty()
+                    && !p.tags.iter().any(|t| t == wanted_tag)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn get_meta(&self, page_id: &str) -> Option<&PageMeta> {
@@ -458,16 +575,89 @@ impl PageStore {
         limit: usize,
         context_lines: usize,
     ) -> Result<Vec<SearchHit>, String> {
+        self.search_with_options(
+            query,
+            &SearchOptions {
+                page_id,
+                mode,
+                limit,
+                context_lines,
+                format: None,
+                tag: None,
+                redact: false,
+            },
+        )
+    }
+
+    pub fn search_with_options(
+        &mut self,
+        query: &str,
+        opts: &SearchOptions<'_>,
+    ) -> Result<Vec<SearchHit>, String> {
         self.refresh()?;
-        let limit = limit.clamp(1, 50);
-        let hits = match mode.to_ascii_lowercase().as_str() {
-            "regex" => self.search_regex(query, page_id, limit, context_lines)?,
-            _ => self.search_bm25(query, page_id, limit, context_lines)?,
+        let limit = opts.limit.clamp(1, 50);
+        let target_ids = self.resolve_target_page_ids(opts.page_id, opts.format, opts.tag)?;
+        let mut hits = match opts.mode.to_ascii_lowercase().as_str() {
+            "regex" => self.search_regex(query, &target_ids, limit, opts.context_lines)?,
+            _ => self.search_bm25(query, &target_ids, limit, opts.context_lines)?,
         };
+
+        if opts.redact || self.limits.redact_secrets {
+            for hit in &mut hits {
+                hit.snippet = redact_text(&hit.snippet).text;
+            }
+        }
 
         let delivered: usize = hits.iter().map(|h| estimate_tokens(&h.snippet)).sum();
         self.record_delivered_tokens(delivered)?;
         Ok(hits)
+    }
+
+    fn resolve_target_page_ids(
+        &self,
+        page_id: Option<&str>,
+        format: Option<FormatKind>,
+        tag: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let tag_lower = tag.map(|t| t.trim().to_ascii_lowercase());
+        if let Some(pid) = page_id {
+            let Some(meta) = self.manifest.pages.get(pid) else {
+                return Err(format!("Page not found: {pid}"));
+            };
+            if let Some(fmt) = format
+                && meta.format != fmt
+            {
+                return Ok(Vec::new());
+            }
+            if let Some(ref wanted_tag) = tag_lower
+                && !wanted_tag.is_empty()
+                && !meta.tags.iter().any(|t| t == wanted_tag)
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![pid.to_string()]);
+        }
+
+        Ok(self
+            .manifest
+            .pages
+            .values()
+            .filter(|meta| {
+                if let Some(fmt) = format
+                    && meta.format != fmt
+                {
+                    return false;
+                }
+                if let Some(ref wanted_tag) = tag_lower
+                    && !wanted_tag.is_empty()
+                    && !meta.tags.iter().any(|t| t == wanted_tag)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|m| m.id.clone())
+            .collect())
     }
 
     fn load_page_index(&mut self, page_id: &str) -> Result<(), String> {
@@ -513,21 +703,15 @@ impl PageStore {
     fn search_bm25(
         &mut self,
         query: &str,
-        page_id: Option<&str>,
+        target_ids: &[String],
         limit: usize,
         context_lines: usize,
     ) -> Result<Vec<SearchHit>, String> {
-        let target_ids: Vec<String> = match page_id {
-            Some(pid) => {
-                if !self.manifest.pages.contains_key(pid) {
-                    return Ok(Vec::new());
-                }
-                vec![pid.to_string()]
-            }
-            None => self.manifest.pages.keys().cloned().collect(),
-        };
+        if target_ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        for pid in &target_ids {
+        for pid in target_ids {
             self.load_page_index(pid)?;
         }
 
@@ -535,13 +719,18 @@ impl PageStore {
             .iter()
             .filter_map(|pid| self.page_indices.get(pid))
             .collect();
-        let ranked = search_page_indices(&refs, query, limit);
+        let parsed = parse_search_query(query);
+        let candidate_limit = if parsed.phrases.is_empty() {
+            limit
+        } else {
+            (limit * 4).clamp(limit, 100)
+        };
+        let ranked = search_page_indices(&refs, query, candidate_limit);
 
         let mut page_cache: BTreeMap<String, String> = BTreeMap::new();
-        let mut hits = Vec::with_capacity(ranked.len());
-        let q_lower: Vec<String> = crate::index::tokenize_terms(query);
+        let mut hits = Vec::with_capacity(limit);
 
-        for (chunk, score) in ranked {
+        for (chunk, mut score) in ranked {
             let Some(meta) = self.manifest.pages.get(&chunk.page_id) else {
                 continue;
             };
@@ -557,17 +746,43 @@ impl PageStore {
                 continue;
             }
 
-            // Focus snippet around the highest-matching line inside this chunk to minimize tokens
+            // If exact `"phrase"` queries were given, require all phrases in this chunk and boost score.
+            if !parsed.phrases.is_empty() {
+                let chunk_lower = lines[c_start..c_end].join("\n").to_ascii_lowercase();
+                if !parsed
+                    .phrases
+                    .iter()
+                    .all(|phrase| chunk_lower.contains(phrase.as_str()))
+                {
+                    continue;
+                }
+                score = ((score * 1.5) * 1000.0).round() / 1000.0;
+            }
+
+            // Focus snippet around the highest-matching line inside this chunk to minimize tokens.
             let mut best_line_idx = c_start;
             let mut best_hits = 0usize;
             for (offset, &line) in lines[c_start..c_end].iter().enumerate() {
                 let lower = line.to_ascii_lowercase();
-                let count = q_lower
+                let phrase_hits = parsed
+                    .phrases
+                    .iter()
+                    .filter(|p| lower.contains(p.as_str()))
+                    .count()
+                    * 10;
+                let term_hits = parsed
+                    .positive_terms
                     .iter()
                     .filter(|t| lower.contains(t.as_str()))
                     .count();
-                if count > best_hits {
-                    best_hits = count;
+                let prefix_hits = parsed
+                    .prefix_terms
+                    .iter()
+                    .filter(|p| lower.contains(p.as_str()))
+                    .count();
+                let total = phrase_hits + term_hits + prefix_hits;
+                if total > best_hits {
+                    best_hits = total;
                     best_line_idx = c_start + offset;
                 }
             }
@@ -586,6 +801,9 @@ impl PageStore {
                 score,
                 snippet,
             });
+            if hits.len() >= limit {
+                break;
+            }
         }
 
         Ok(hits)
@@ -594,7 +812,7 @@ impl PageStore {
     fn search_regex(
         &self,
         pattern: &str,
-        page_id: Option<&str>,
+        target_ids: &[String],
         limit: usize,
         context_lines: usize,
     ) -> Result<Vec<SearchHit>, String> {
@@ -602,16 +820,11 @@ impl PageStore {
         let mut hits = Vec::new();
         let radius = context_lines.clamp(0, 15);
 
-        let target_ids: Vec<String> = match page_id {
-            Some(pid) => vec![pid.to_string()],
-            None => self.manifest.pages.keys().cloned().collect(),
-        };
-
         for pid in target_ids {
-            let Some(meta) = self.manifest.pages.get(&pid) else {
+            let Some(meta) = self.manifest.pages.get(pid) else {
                 return Err(format!("Page not found: {pid}"));
             };
-            let raw = self.load_raw(&pid)?;
+            let raw = self.load_raw(pid)?;
             let lines: Vec<&str> = raw.lines().collect();
 
             let mut idx = 0;
@@ -657,7 +870,9 @@ impl PageStore {
                 end_line,
                 tail_lines: None,
                 json_path,
+                grep: None,
                 as_markdown,
+                redact: false,
                 max_tokens,
             },
         )
@@ -677,11 +892,15 @@ impl PageStore {
             .ok_or_else(|| format!("Page not found: {page_id}"))?;
         let raw = self.load_raw(page_id)?;
         let max_tokens = opts.max_tokens.clamp(64, 16_000);
+        let should_redact = opts.redact || self.limits.redact_secrets;
 
         if let Some(path) = opts.json_path {
             let val = query_json_path(&raw, path)?;
-            let pretty = serde_json::to_string_pretty(&val)
+            let mut pretty = serde_json::to_string_pretty(&val)
                 .map_err(|e| format!("Failed to serialize JSON query result: {e}"))?;
+            if should_redact {
+                pretty = redact_text(&pretty).text;
+            }
             let (content, truncated, delivered_tokens) = cap_to_tokens(&pretty, max_tokens);
             self.record_delivered_tokens(delivered_tokens)?;
             return Ok(ReadSlice {
@@ -718,7 +937,46 @@ impl PageStore {
             });
         }
 
-        let (actual_start, actual_end, truncated, out_lines) = if let Some(tail) = opts.tail_lines {
+        let (actual_start, actual_end, truncated, out_lines) = if let Some(grep_pat) = opts.grep {
+            let re = Regex::new(grep_pat)
+                .map_err(|e| format!("Invalid grep regex '{grep_pat}': {e}"))?;
+            let s_line = opts.start_line.unwrap_or(1).max(1).min(total_lines);
+            let e_line = opts
+                .end_line
+                .unwrap_or(total_lines)
+                .max(s_line)
+                .min(total_lines);
+
+            let mut out = Vec::new();
+            let mut used_tokens = 0usize;
+            let mut first_kept = s_line;
+            let mut last_kept = 0usize;
+            let mut trunc = false;
+
+            for (offset, &line) in lines[s_line - 1..e_line].iter().enumerate() {
+                if !re.is_match(line) {
+                    continue;
+                }
+                let line_no = s_line + offset;
+                let formatted = format!("{line_no}: {line}");
+                let cost = estimate_tokens(&formatted) + 1;
+                if used_tokens + cost > max_tokens && !out.is_empty() {
+                    trunc = true;
+                    break;
+                }
+                if out.is_empty() {
+                    first_kept = line_no;
+                }
+                out.push(formatted);
+                used_tokens += cost;
+                last_kept = line_no;
+            }
+            if out.is_empty() {
+                (s_line, 0, false, out)
+            } else {
+                (first_kept, last_kept, trunc, out)
+            }
+        } else if let Some(tail) = opts.tail_lines {
             let n = tail.max(1).min(total_lines);
             let s_line = total_lines - n + 1;
             let mut rev_lines = Vec::new();
@@ -767,7 +1025,10 @@ impl PageStore {
             (s_line, end_kept, trunc, out)
         };
 
-        let content = out_lines.join("\n");
+        let mut content = out_lines.join("\n");
+        if should_redact {
+            content = redact_text(&content).text;
+        }
         let delivered_tokens = estimate_tokens(&content);
         self.record_delivered_tokens(delivered_tokens)?;
 
@@ -981,6 +1242,124 @@ impl PageStore {
         self.root.join("pages").join(format!("{id}.zlib"))
     }
 
+    /// Verify SHA-256 integrity of every stored `.zlib` payload, `.idx.zlib` index,
+    /// and detect orphan files under `pages/`. When `repair` is true, rebuilds missing/corrupt
+    /// indices from valid payloads, removes unrecoverable manifest entries, and cleans orphans.
+    pub fn fsck(&mut self, repair: bool) -> Result<FsckReport, String> {
+        let _lock = if repair {
+            Some(ManifestLock::acquire(&self.root)?)
+        } else {
+            None
+        };
+        self.manifest = read_manifest(&self.root)?;
+
+        let mut report = FsckReport {
+            checked_pages: self.manifest.pages.len(),
+            ..Default::default()
+        };
+
+        let mut broken_ids: Vec<String> = Vec::new();
+        let mut rebuild_ids: Vec<(String, String)> = Vec::new();
+
+        for (id, meta) in &self.manifest.pages {
+            let payload_path = self.page_file(id);
+            if !payload_path.exists() {
+                report.missing_payloads.push(id.clone());
+                broken_ids.push(id.clone());
+                continue;
+            }
+            let raw_text = match fs::read(&payload_path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| decompress_zlib(&bytes))
+                .and_then(|raw| String::from_utf8(raw).map_err(|e| e.to_string()))
+            {
+                Ok(text) => {
+                    let actual_sha = sha256_hex(text.as_bytes());
+                    if actual_sha != meta.sha256 {
+                        report.sha256_mismatches.push(id.clone());
+                        broken_ids.push(id.clone());
+                        continue;
+                    }
+                    text
+                }
+                Err(_) => {
+                    report.sha256_mismatches.push(id.clone());
+                    broken_ids.push(id.clone());
+                    continue;
+                }
+            };
+
+            let idx_path = self.page_index_file(id);
+            let idx_ok = idx_path.exists()
+                && fs::read(&idx_path)
+                    .ok()
+                    .and_then(|c| decompress_zlib(&c).ok())
+                    .and_then(|raw| serde_json::from_slice::<PageIndex>(&raw).ok())
+                    .is_some();
+            if !idx_ok {
+                report.missing_or_corrupt_indices.push(id.clone());
+                if repair {
+                    rebuild_ids.push((id.clone(), raw_text));
+                }
+            } else {
+                report.ok_pages += 1;
+            }
+        }
+
+        // Scan `pages/` for orphan files not belonging to any active page in manifest.json.
+        let mut expected_files: HashSet<String> = HashSet::new();
+        for id in self.manifest.pages.keys() {
+            expected_files.insert(format!("{id}.zlib"));
+            expected_files.insert(format!("{id}.idx.zlib"));
+        }
+        let pages_dir = self.root.join("pages");
+        let mut orphan_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&pages_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !expected_files.contains(name)
+                {
+                    report.orphan_files.push(name.to_string());
+                    orphan_paths.push(path);
+                }
+            }
+        }
+        report.orphan_files.sort();
+
+        if repair {
+            for (id, raw_text) in rebuild_ids {
+                let rebuilt = PageIndex::build(&id, &raw_text);
+                let idx_json = serde_json::to_vec(&rebuilt)
+                    .map_err(|e| format!("Failed to serialize rebuilt index {id}: {e}"))?;
+                let compressed_idx = compress_zlib(&idx_json)?;
+                atomic_write(&self.page_index_file(&id), &compressed_idx)?;
+                self.page_indices.insert(id, rebuilt);
+                report.repaired_indices += 1;
+                report.ok_pages += 1;
+            }
+
+            if !broken_ids.is_empty() {
+                for id in &broken_ids {
+                    self.manifest.pages.remove(id);
+                    self.remove_page_files(id);
+                    self.page_indices.remove(id);
+                    report.removed_broken_pages += 1;
+                }
+                self.persist_manifest_locked()?;
+            }
+
+            for path in orphan_paths {
+                if fs::remove_file(&path).is_ok() {
+                    report.removed_orphans += 1;
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
     fn page_index_file(&self, id: &str) -> PathBuf {
         self.root.join("pages").join(format!("{id}.idx.zlib"))
     }
@@ -1004,12 +1383,30 @@ impl PageStore {
     }
 
     fn persist_manifest_locked(&mut self) -> Result<(), String> {
+        self.manifest.schema_version = SCHEMA_VERSION;
         let json = serde_json::to_vec_pretty(&self.manifest)
             .map_err(|e| format!("Failed to serialize manifest: {e}"))?;
         atomic_write(&self.root.join("manifest.json"), &json)?;
         self.manifest_stamp = manifest_file_stamp(&self.root);
         Ok(())
     }
+}
+
+fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let cleaned = item.trim().to_ascii_lowercase();
+        if cleaned.is_empty() || cleaned.len() > 48 {
+            continue;
+        }
+        if !out.contains(&cleaned) {
+            out.push(cleaned);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Parse human duration strings like `7d`, `24h`, `30m`, `45s`, `2w`.

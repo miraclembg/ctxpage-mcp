@@ -375,6 +375,7 @@ fn summarize_har(content: &str) -> String {
     let mut s_err = 0usize;
     let mut total_bytes: u64 = 0;
     let mut hosts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mime_bytes: BTreeMap<&'static str, u64> = BTreeMap::new();
 
     // (entry_idx, status, time_ms, method, url, detail)
     let mut failures: Vec<(usize, i64, f64, String, String, String)> = Vec::new();
@@ -391,11 +392,8 @@ fn summarize_har(content: &str) -> String {
             .and_then(Value::as_str)
             .unwrap_or("GET")
             .to_string();
-        let url = req
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("");
+        let url = crate::redact::redact_url_query(raw_url);
         let status = resp.get("status").and_then(Value::as_i64).unwrap_or(0);
         let raw_time = entry.get("time").and_then(Value::as_f64).unwrap_or(0.0);
         let time_ms = if raw_time.is_finite() && raw_time > 0.0 {
@@ -442,6 +440,26 @@ fn summarize_har(content: &str) -> String {
             .get("mimeType")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let mime_lower = mime.to_ascii_lowercase();
+        let mime_cat = if mime_lower.contains("json") {
+            "json"
+        } else if mime_lower.contains("javascript") || mime_lower.contains("ecmascript") {
+            "js"
+        } else if mime_lower.contains("css") {
+            "css"
+        } else if mime_lower.contains("html") {
+            "html"
+        } else if mime_lower.starts_with("image/") {
+            "image"
+        } else if mime_lower.starts_with("font/") || mime_lower.contains("woff") {
+            "font"
+        } else {
+            "other"
+        };
+        if resp_size > 0 {
+            *mime_bytes.entry(mime_cat).or_insert(0) += resp_size;
+        }
+
         let body_text = if encoding.eq_ignore_ascii_case("base64") {
             None
         } else {
@@ -450,9 +468,7 @@ fn summarize_har(content: &str) -> String {
 
         let parsed_json_body = body_text.and_then(|t| {
             let tr = t.trim_start();
-            if (mime.to_ascii_lowercase().contains("json")
-                || tr.starts_with('{')
-                || tr.starts_with('['))
+            if (mime_lower.contains("json") || tr.starts_with('{') || tr.starts_with('['))
                 && !tr.is_empty()
             {
                 serde_json::from_str::<Value>(tr).ok()
@@ -506,6 +522,32 @@ fn summarize_har(content: &str) -> String {
         host_list.len(),
         total_bytes
     );
+
+    if !timings.is_empty() {
+        let mut asc: Vec<f64> = timings.iter().map(|t| t.1).collect();
+        asc.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pct = |p: f64| -> f64 {
+            let idx = ((asc.len().saturating_sub(1)) as f64 * p).round() as usize;
+            asc[idx.min(asc.len() - 1)]
+        };
+        out.push_str(&format!(
+            "\nLatency: p50={:.1}ms, p95={:.1}ms, p99={:.1}ms, max={:.1}ms",
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            asc[asc.len() - 1]
+        ));
+    }
+
+    if !mime_bytes.is_empty() {
+        let mut mvec: Vec<(&'static str, u64)> = mime_bytes.into_iter().collect();
+        mvec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let parts: Vec<String> = mvec
+            .into_iter()
+            .map(|(cat, bytes)| format!("{cat}={bytes}B"))
+            .collect();
+        out.push_str(&format!("\nTransfer by type: {}", parts.join(", ")));
+    }
 
     if !host_list.is_empty() {
         let top_hosts: Vec<String> = host_list

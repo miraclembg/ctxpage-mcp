@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.0 - 2026-12-09
+
+- **MCP specification conformance (`2025-03-26`):**
+  - Added official MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all tools so MCP hosts can safely auto-approve read-only operations.
+  - Added JSON-RPC 2.0 batching (`[{...}, ...]`) across stdio and Streamable HTTP transports.
+  - Added `resources/templates/list` (`ctxpage://pages/{page_id}`, `ctxpage://checkpoints/{session}`), `prompts/list`, and `prompts/get` (`investigate-log`, `analyze-har`, `inspect-database`, `resume-checkpoint`).
+  - Upgraded Streamable HTTP transport (`src/http.rs`) to concurrent worker threads (capped at 64), `Mcp-Session-Id` header generation/propagation, `DELETE /mcp` session termination (`204 No Content`), CORS headers, and `Origin` DNS-rebinding rejection (`403 Forbidden` for non-loopback origins).
+- **Deterministic secret redaction (`src/redact.rs`):**
+  - Added pure-Rust secret masking (`--redact-secrets`, `CTXPAGE_REDACT_SECRETS=1`, or per-call `redact: true` on `page_ingest`/`page_search`/`page_read`) replacing PEM private keys, AWS/GitHub/API keys, JWTs, `Authorization`/`Cookie` headers, DB URL passwords, and sensitive query parameters with deterministic `[REDACTED:<KIND>:<6hex>]` correlation tags before writing to disk or returning slices.
+- **BM25+ retrieval, tagging, and `page_read` `grep`:**
+  - Upgraded retrieval to BM25+ (`delta = 0.5`) with `"exact phrase"` matching, `-exclude` negation, and `prefix*` wildcard expansion.
+  - Added page `tags` (`--tag` / `tags`), `format`/`tag` filtering on `page_search` and `page_list`, and regex line filtering (`grep` / `--grep`) in `page_read` / `read`.
+- **Deeper pure-Rust inspectors:**
+  - HAR: added `p50`/`p95`/`p99`/`max` latency percentiles, MIME transfer breakdown (`json`/`js`/`css`/`html`/`image`/`font`/`other`), and automatic URL query-token redaction in summaries.
+  - Parquet: added Parquet 2.x `LogicalType` decoding (`SchemaElement` field 10) and `Statistics.distinct_count`.
+  - PDF: added `/ASCIIHexDecode`, `/ASCII85Decode`, and chained `/Filter` pipeline decoding (e.g. `[/ASCII85Decode /FlateDecode]`).
+- **Storage durability & agent coverage:**
+  - Stamped `schema_version = 1` in `manifest.json` and `checkpoints/<session>.json` (100% backward compatible with `0.2.x`–`0.5.x` stores) and documented the `1.x` stability contract in `docs/SPEC.md`.
+  - Added `ctxpage-mcp fsck [--repair] [--json]` and `ctxpage-mcp doctor --verify-store` for SHA-256 payload/index verification and orphan cleanup.
+  - Added Windsurf (`~/.codeium/windsurf/mcp_config.json`) and VS Code (`~/.vscode/mcp.json`) to `ctxpage-mcp setup` and `doctor` (7 agents total).
+
 ## 0.5.0 - 2026-12-09
 
 - Added **HAR (HTTP Archive) & network trace analyzer** (`FormatKind::Har`, auto-detected from `.har` or JSON `log.entries` without double-parsing large payloads): summarizes status buckets (`2xx`/`3xx`/`4xx`/`5xx`/errors), top hosts, failed requests with `entries[i]` indices, slowest requests, and deduplicated normalized-`:id` JSON API payload schemas; supports `page_read` `json_path` lookups (`log.entries[0].response.content.text`).

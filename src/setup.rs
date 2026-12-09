@@ -8,6 +8,8 @@ pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/ctxpage-mcp/SKILL.md
 pub enum AgentKind {
     Claude,
     Cursor,
+    Windsurf,
+    VsCode,
     Gemini,
     Codex,
     OpenCode,
@@ -18,6 +20,8 @@ impl AgentKind {
         &[
             Self::Claude,
             Self::Cursor,
+            Self::Windsurf,
+            Self::VsCode,
             Self::Gemini,
             Self::Codex,
             Self::OpenCode,
@@ -28,11 +32,13 @@ impl AgentKind {
         match name.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" => Ok(Self::Claude),
             "cursor" => Ok(Self::Cursor),
+            "windsurf" | "codeium" => Ok(Self::Windsurf),
+            "vscode" | "vs-code" | "copilot" => Ok(Self::VsCode),
             "gemini" | "gemini-cli" => Ok(Self::Gemini),
             "codex" => Ok(Self::Codex),
             "opencode" => Ok(Self::OpenCode),
             other => Err(format!(
-                "Unknown agent '{other}'. Valid values: claude, cursor, gemini, codex, opencode"
+                "Unknown agent '{other}'. Valid values: claude, cursor, windsurf, vscode, gemini, codex, opencode"
             )),
         }
     }
@@ -41,6 +47,8 @@ impl AgentKind {
         match self {
             Self::Claude => "Claude Code",
             Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::VsCode => "VS Code",
             Self::Gemini => "Gemini CLI",
             Self::Codex => "Codex CLI",
             Self::OpenCode => "OpenCode",
@@ -51,6 +59,11 @@ impl AgentKind {
         match self {
             Self::Claude => home.join(".claude.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
+            Self::Windsurf => home
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json"),
+            Self::VsCode => home.join(".vscode").join("mcp.json"),
             Self::Gemini => home.join(".gemini").join("settings.json"),
             Self::Codex => home.join(".codex").join("config.toml"),
             Self::OpenCode => home.join(".config").join("opencode").join("opencode.json"),
@@ -78,7 +91,7 @@ impl AgentKind {
                     .join("ctxpage-mcp")
                     .join("SKILL.md"),
             ),
-            Self::Cursor | Self::Gemini => None,
+            Self::Cursor | Self::Windsurf | Self::VsCode | Self::Gemini => None,
         }
     }
 
@@ -90,6 +103,8 @@ impl AgentKind {
         match self {
             Self::Claude => home.join(".claude").exists(),
             Self::Cursor => home.join(".cursor").exists(),
+            Self::Windsurf => home.join(".codeium").join("windsurf").exists(),
+            Self::VsCode => home.join(".vscode").exists(),
             Self::Gemini => home.join(".gemini").exists(),
             Self::Codex => home.join(".codex").exists(),
             Self::OpenCode => home.join(".config").join("opencode").exists(),
@@ -118,6 +133,13 @@ pub struct SetupActionReport {
     pub action: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum JsonMcpSchema {
+    Standard,
+    OpenCode,
+    VsCode,
+}
+
 pub fn run_setup(opts: &SetupOptions) -> Result<Vec<SetupActionReport>, String> {
     let targets: Vec<AgentKind> = if opts.agents.is_empty() {
         AgentKind::all()
@@ -139,57 +161,43 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<SetupActionReport>, String> 
         let skill_path = agent.skill_path(&opts.home);
         let mut hook_path = None;
 
+        let action_label = |opts: &SetupOptions| -> String {
+            if opts.remove {
+                if opts.dry_run {
+                    "would remove"
+                } else {
+                    "removed"
+                }
+            } else if opts.dry_run {
+                "would configure"
+            } else {
+                "configured"
+            }
+            .to_string()
+        };
+
         let action = match agent {
             AgentKind::Codex => {
                 setup_codex_toml(&cfg_path, opts)?;
-                if opts.remove {
-                    if opts.dry_run {
-                        "would remove"
-                    } else {
-                        "removed"
-                    }
-                    .to_string()
-                } else if opts.dry_run {
-                    "would configure".to_string()
-                } else {
-                    "configured".to_string()
-                }
+                action_label(opts)
             }
             AgentKind::OpenCode => {
-                setup_json_mcp(&cfg_path, "mcp", true, opts)?;
-                if opts.remove {
-                    if opts.dry_run {
-                        "would remove"
-                    } else {
-                        "removed"
-                    }
-                    .to_string()
-                } else if opts.dry_run {
-                    "would configure".to_string()
-                } else {
-                    "configured".to_string()
-                }
+                setup_json_mcp(&cfg_path, "mcp", JsonMcpSchema::OpenCode, opts)?;
+                action_label(opts)
             }
-            AgentKind::Claude | AgentKind::Cursor | AgentKind::Gemini => {
-                setup_json_mcp(&cfg_path, "mcpServers", false, opts)?;
+            AgentKind::VsCode => {
+                setup_json_mcp(&cfg_path, "servers", JsonMcpSchema::VsCode, opts)?;
+                action_label(opts)
+            }
+            AgentKind::Claude | AgentKind::Cursor | AgentKind::Windsurf | AgentKind::Gemini => {
+                setup_json_mcp(&cfg_path, "mcpServers", JsonMcpSchema::Standard, opts)?;
                 if agent == AgentKind::Claude && (opts.with_hooks || opts.remove) {
                     let hp = opts.home.join(".claude").join("settings.json");
                     if setup_claude_hook(&hp, opts)? {
                         hook_path = Some(hp);
                     }
                 }
-                if opts.remove {
-                    if opts.dry_run {
-                        "would remove"
-                    } else {
-                        "removed"
-                    }
-                    .to_string()
-                } else if opts.dry_run {
-                    "would configure".to_string()
-                } else {
-                    "configured".to_string()
-                }
+                action_label(opts)
             }
         };
 
@@ -330,7 +338,7 @@ fn setup_claude_hook(path: &Path, opts: &SetupOptions) -> Result<bool, String> {
 fn setup_json_mcp(
     path: &Path,
     root_key: &str,
-    opencode_schema: bool,
+    schema: JsonMcpSchema,
     opts: &SetupOptions,
 ) -> Result<(), String> {
     let mut root: Value = if path.exists() {
@@ -361,26 +369,41 @@ fn setup_json_mcp(
             .as_object_mut()
             .ok_or_else(|| format!("'{root_key}' in {} is not a JSON object", path.display()))?;
 
-        let entry = if opencode_schema {
-            let mut cmd = vec![opts.binary_path.clone()];
-            if opts.allow_exec {
-                cmd.push("--allow-exec".to_string());
+        let entry = match schema {
+            JsonMcpSchema::OpenCode => {
+                let mut cmd = vec![opts.binary_path.clone()];
+                if opts.allow_exec {
+                    cmd.push("--allow-exec".to_string());
+                }
+                json!({
+                    "type": "local",
+                    "command": cmd,
+                    "enabled": true
+                })
             }
-            json!({
-                "type": "local",
-                "command": cmd,
-                "enabled": true
-            })
-        } else {
-            let args: Vec<&str> = if opts.allow_exec {
-                vec!["--allow-exec"]
-            } else {
-                vec![]
-            };
-            json!({
-                "command": opts.binary_path,
-                "args": args
-            })
+            JsonMcpSchema::VsCode => {
+                let args: Vec<&str> = if opts.allow_exec {
+                    vec!["--allow-exec"]
+                } else {
+                    vec![]
+                };
+                json!({
+                    "type": "stdio",
+                    "command": opts.binary_path,
+                    "args": args
+                })
+            }
+            JsonMcpSchema::Standard => {
+                let args: Vec<&str> = if opts.allow_exec {
+                    vec!["--allow-exec"]
+                } else {
+                    vec![]
+                };
+                json!({
+                    "command": opts.binary_path,
+                    "args": args
+                })
+            }
         };
 
         servers.insert("ctxpage".to_string(), entry);
@@ -538,6 +561,8 @@ pub fn run_doctor(home: &Path, data_dir: &Path, binary_path: &str) -> Vec<Doctor
                 match agent {
                     AgentKind::Claude => "claude",
                     AgentKind::Cursor => "cursor",
+                    AgentKind::Windsurf => "windsurf",
+                    AgentKind::VsCode => "vscode",
                     AgentKind::Gemini => "gemini",
                     AgentKind::Codex => "codex",
                     AgentKind::OpenCode => "opencode",
@@ -566,7 +591,11 @@ fn is_agent_registered(agent: AgentKind, path: &Path) -> bool {
             .ok()
             .and_then(|v| v.get("mcp").and_then(|m| m.get("ctxpage")).cloned())
             .is_some(),
-        AgentKind::Claude | AgentKind::Cursor | AgentKind::Gemini => {
+        AgentKind::VsCode => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("servers").and_then(|m| m.get("ctxpage")).cloned())
+            .is_some(),
+        AgentKind::Claude | AgentKind::Cursor | AgentKind::Windsurf | AgentKind::Gemini => {
             serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v.get("mcpServers").and_then(|m| m.get("ctxpage")).cloned())

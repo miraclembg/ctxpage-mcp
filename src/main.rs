@@ -11,8 +11,10 @@ use ctxpage_mcp::http::{HttpMcpConfig, serve_http};
 use ctxpage_mcp::mcp::McpServer;
 use ctxpage_mcp::setup::{AgentKind, SetupOptions, run_doctor, run_setup};
 use ctxpage_mcp::store::{
-    DEFAULT_MAX_INGEST_BYTES, GcOptions, PageStore, ReadOptions, StoreLimits, parse_duration_spec,
+    DEFAULT_MAX_INGEST_BYTES, GcOptions, IngestOptions, PageStore, ReadOptions, SearchOptions,
+    StoreLimits, parse_duration_spec,
 };
+use ctxpage_mcp::types::FormatKind;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 #[command(
     name = "ctxpage-mcp",
     version,
-    about = "Local MCP server and CLI in safe Rust for disk-backed paging and search over large logs, JSON, HTML, diffs, and code."
+    about = "Local MCP server and CLI in safe Rust for disk-backed paging, search, binary inspection, and compaction checkpoints."
 )]
 struct Cli {
     /// Directory for compressed page store & per-page BM25 index (default: $CTXPAGE_DIR or ~/.ctxpage)
@@ -30,6 +32,10 @@ struct Cli {
     /// Enable the `page_exec` shell tool in MCP mode (disabled by default for strict read-only safety)
     #[arg(long, global = true, default_value_t = false)]
     allow_exec: bool,
+
+    /// Mask high-confidence secrets (Bearer/API keys, JWTs, AWS/GitHub tokens, DB passwords, PEM keys) on ingest/search/read (or $CTXPAGE_REDACT_SECRETS=1)
+    #[arg(long, global = true, default_value_t = false)]
+    redact_secrets: bool,
 
     /// Maximum single-input ingest size in MiB (default: $CTXPAGE_MAX_INGEST_MB or 64)
     #[arg(long, global = true)]
@@ -51,19 +57,19 @@ struct Cli {
 enum Commands {
     /// Start the MCP JSON-RPC 2.0 server (stdio by default, or Streamable HTTP with --http)
     Serve {
-        /// Optional HTTP bind address (e.g. 127.0.0.1:8787) for Streamable HTTP MCP (`POST /mcp`, `GET /health`)
+        /// Optional HTTP bind address (e.g. 127.0.0.1:8787) for Streamable HTTP MCP (`POST/DELETE /mcp`, `GET /health`)
         #[arg(long)]
         http: Option<String>,
         /// Optional Bearer token required in `Authorization: Bearer <TOKEN>` when --http is enabled
         #[arg(long)]
         auth_token: Option<String>,
     },
-    /// Register ctxpage-mcp with detected coding agents (Claude Code, Cursor, Gemini CLI, Codex, OpenCode)
+    /// Register ctxpage-mcp with detected coding agents (Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex, OpenCode)
     Setup {
-        /// Specific agents to configure (repeatable): claude, cursor, gemini, codex, opencode
+        /// Specific agents to configure (repeatable): claude, cursor, windsurf, vscode, gemini, codex, opencode
         #[arg(long = "agent")]
         agents: Vec<String>,
-        /// Also install a PostToolUse Bash auto-paging hook for Claude Code (~/.claude/settings.json)
+        /// Also install PostToolUse (Bash) and SessionStart (compact) hooks for Claude Code (~/.claude/settings.json)
         #[arg(long, default_value_t = false)]
         with_hooks: bool,
         /// Preview changes without writing files
@@ -77,7 +83,20 @@ enum Commands {
         no_backup: bool,
     },
     /// Check binary, page store health, and which coding agents are configured
-    Doctor,
+    Doctor {
+        /// Also verify SHA-256 payload and index integrity for every stored page
+        #[arg(long, default_value_t = false)]
+        verify_store: bool,
+    },
+    /// Verify SHA-256 integrity of stored payloads/indices and optionally repair or remove orphans
+    Fsck {
+        /// Rebuild missing/corrupt indices, drop broken manifest entries, and delete orphan files
+        #[arg(long, default_value_t = false)]
+        repair: bool,
+        /// Print machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Ingest a file (plain text, `.gz`, `.har`, `.sqlite`, `.parquet`, `.pdf`) or stdin ('-') into the page store
     Ingest {
         /// File path to ingest (plain text, `.gz`, `.har`, `.sqlite`, `.parquet`, `.pdf`), or '-' for stdin
@@ -87,6 +106,12 @@ enum Commands {
         label: Option<String>,
         #[arg(short, long)]
         format: Option<String>,
+        /// Optional tags for organizing and filtering pages (repeatable)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Mask high-confidence secrets before storing on disk
+        #[arg(long, default_value_t = false)]
+        redact: bool,
     },
     /// Handle Claude Code PostToolUse / SessionStart(compact) hook JSON or raw piped command output on stdin
     Hook {
@@ -102,19 +127,26 @@ enum Commands {
         #[command(subcommand)]
         action: CheckpointCommand,
     },
-    /// Search stored pages via BM25 or regex
+    /// Search stored pages via BM25+ (supports "phrase", -exclude, prefix*) or regex
     Search {
         query: String,
         #[arg(short, long)]
         page_id: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
         #[arg(short, long, default_value = "bm25")]
         mode: String,
         #[arg(short = 'n', long, default_value_t = 5)]
         limit: usize,
         #[arg(short = 'C', long, default_value_t = 3)]
         context_lines: usize,
+        /// Mask high-confidence secrets in returned snippets
+        #[arg(long, default_value_t = false)]
+        redact: bool,
     },
-    /// Read an exact line slice, tail lines, clean Markdown (for HTML), or JSON/JSONL path from a stored page
+    /// Read an exact line slice, tail lines, regex-filtered lines (--grep), clean Markdown, or JSON/JSONL/HAR path
     Read {
         page_id: String,
         #[arg(long)]
@@ -124,16 +156,27 @@ enum Commands {
         /// Read the last N lines of the page (overrides --start-line / --end-line)
         #[arg(long)]
         tail: Option<usize>,
+        /// Return only lines matching this regex within start_line..end_line
+        #[arg(long)]
+        grep: Option<String>,
         #[arg(long)]
         json_path: Option<String>,
         /// Convert HTML pages to clean Markdown before slicing
         #[arg(long, default_value_t = false)]
         markdown: bool,
+        /// Mask high-confidence secrets in returned output
+        #[arg(long, default_value_t = false)]
+        redact: bool,
         #[arg(long, default_value_t = 1500)]
         max_tokens: usize,
     },
-    /// List all stored pages
-    List,
+    /// List stored pages (optionally filtered by --format and/or --tag)
+    List {
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Show token savings & compression telemetry
     Stats,
     /// Delete a single page or all pages
@@ -278,10 +321,15 @@ fn resolve_store_limits(cli: &Cli) -> Result<StoreLimits, String> {
         None => None,
     };
 
+    let env_redact = std::env::var("CTXPAGE_REDACT_SECRETS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
     Ok(StoreLimits {
         max_ingest_bytes,
         auto_gc_max_bytes,
         auto_gc_ttl,
+        redact_secrets: cli.redact_secrets || env_redact,
     })
 }
 
@@ -314,7 +362,7 @@ fn run() -> Result<(), String> {
             let mut server = McpServer::new(store, cli.allow_exec);
             if let Some(bind_addr) = http {
                 serve_http(
-                    &mut server,
+                    server,
                     &HttpMcpConfig {
                         bind_addr,
                         auth_token,
@@ -348,7 +396,7 @@ fn run() -> Result<(), String> {
             let reports = run_setup(&opts)?;
             if reports.is_empty() {
                 println!(
-                    "No coding agents auto-detected under {}. Pass --agent claude|cursor|gemini|codex|opencode to create a config explicitly.",
+                    "No coding agents auto-detected under {}. Pass --agent claude|cursor|windsurf|vscode|gemini|codex|opencode to create a config explicitly.",
                     opts.home.display()
                 );
                 return Ok(());
@@ -384,11 +432,64 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Doctor => {
+        Commands::Doctor { verify_store } => {
             let checks = run_doctor(&home_dir(), &data_dir, &current_binary_path());
             for c in &checks {
                 let status = if c.ok { "ok  " } else { "warn" };
                 println!("{status}  {:14} {}", c.name, c.detail);
+            }
+            if verify_store {
+                let mut store = PageStore::open_with_limits(&data_dir, limits)?;
+                let rep = store.fsck(false)?;
+                let status = if rep.is_healthy() { "ok  " } else { "warn" };
+                println!(
+                    "{status}  {:14} checked={} ok={} missing_payload={} sha256_mismatch={} bad_idx={} orphans={}",
+                    "store_fsck",
+                    rep.checked_pages,
+                    rep.ok_pages,
+                    rep.missing_payloads.len(),
+                    rep.sha256_mismatches.len(),
+                    rep.missing_or_corrupt_indices.len(),
+                    rep.orphan_files.len()
+                );
+                if !rep.is_healthy() {
+                    return Err(
+                        "Store integrity check found issues (run `ctxpage-mcp fsck --repair`)"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Fsck { repair, json } => {
+            let mut store = PageStore::open_with_limits(&data_dir, limits)?;
+            let rep = store.fsck(repair)?;
+            if json {
+                let encoded = serde_json::to_string_pretty(&rep)
+                    .map_err(|e| format!("Failed to encode fsck JSON: {e}"))?;
+                println!("{encoded}");
+            } else {
+                println!(
+                    "fsck (repair={repair}): checked={} ok={} missing_payload={} sha256_mismatch={} bad_idx={} orphans={}",
+                    rep.checked_pages,
+                    rep.ok_pages,
+                    rep.missing_payloads.len(),
+                    rep.sha256_mismatches.len(),
+                    rep.missing_or_corrupt_indices.len(),
+                    rep.orphan_files.len()
+                );
+                if repair {
+                    println!(
+                        "repaired: rebuilt_indices={} removed_broken_pages={} removed_orphans={}",
+                        rep.repaired_indices, rep.removed_broken_pages, rep.removed_orphans
+                    );
+                }
+            }
+            if !repair && !rep.is_healthy() {
+                return Err(
+                    "Store integrity issues detected. Run `ctxpage-mcp fsck --repair` to fix."
+                        .to_string(),
+                );
             }
             Ok(())
         }
@@ -396,18 +497,39 @@ fn run() -> Result<(), String> {
             input,
             label,
             format,
+            tags,
+            redact,
         } => {
             let max_bytes = limits.max_ingest_bytes;
             let mut store = PageStore::open_with_limits(&data_dir, limits)?;
+            let opts = IngestOptions {
+                tags: &tags,
+                redact,
+            };
             let res = if input == "-" {
                 let buf = read_stdin_bounded(max_bytes)?;
                 let lbl = label.as_deref().unwrap_or("stdin");
-                store.ingest(&buf, lbl, format.as_deref())?
+                store.ingest_with_options(&buf, lbl, format.as_deref(), &opts)?
             } else {
-                store.ingest_file(&input, label.as_deref(), format.as_deref())?
+                store.ingest_file_with_options(
+                    &input,
+                    label.as_deref(),
+                    format.as_deref(),
+                    &opts,
+                )?
+            };
+            let redact_note = if res.redacted_secrets > 0 {
+                format!("\nredacted_secrets: {}", res.redacted_secrets)
+            } else {
+                String::new()
+            };
+            let tags_note = if !res.page.tags.is_empty() {
+                format!("\ntags: {}", res.page.tags.join(", "))
+            } else {
+                String::new()
             };
             println!(
-                "page_id: {} (dedup={})\nraw_tokens: {} -> summary_tokens: {} ({:.2}% saved)\ndisk: {} B -> {} B\n\n{}",
+                "page_id: {} (dedup={})\nraw_tokens: {} -> summary_tokens: {} ({:.2}% saved)\ndisk: {} B -> {} B{redact_note}{tags_note}\n\n{}",
                 res.page.id,
                 res.deduplicated,
                 res.page.raw_tokens,
@@ -513,12 +635,33 @@ fn run() -> Result<(), String> {
         Commands::Search {
             query,
             page_id,
+            format,
+            tag,
             mode,
             limit,
             context_lines,
+            redact,
         } => {
             let mut store = PageStore::open_with_limits(&data_dir, limits)?;
-            let hits = store.search(&query, page_id.as_deref(), &mode, limit, context_lines)?;
+            let fmt_kind = match format.as_deref() {
+                Some(f) => Some(
+                    FormatKind::parse_hint(f)
+                        .ok_or_else(|| format!("Unknown format filter '{f}'"))?,
+                ),
+                None => None,
+            };
+            let hits = store.search_with_options(
+                &query,
+                &SearchOptions {
+                    page_id: page_id.as_deref(),
+                    mode: &mode,
+                    limit,
+                    context_lines,
+                    format: fmt_kind,
+                    tag: tag.as_deref(),
+                    redact,
+                },
+            )?;
             if hits.is_empty() {
                 println!("No matches found.");
                 return Ok(());
@@ -542,8 +685,10 @@ fn run() -> Result<(), String> {
             start_line,
             end_line,
             tail,
+            grep,
             json_path,
             markdown,
+            redact,
             max_tokens,
         } => {
             let mut store = PageStore::open_with_limits(&data_dir, limits)?;
@@ -554,7 +699,9 @@ fn run() -> Result<(), String> {
                     end_line,
                     tail_lines: tail,
                     json_path: json_path.as_deref(),
+                    grep: grep.as_deref(),
                     as_markdown: markdown,
+                    redact,
                     max_tokens,
                 },
             )?;
@@ -571,16 +718,28 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::List => {
+        Commands::List { format, tag } => {
             let store = PageStore::open(&data_dir)?;
-            let pages = store.list_pages();
+            let fmt_kind = match format.as_deref() {
+                Some(f) => Some(
+                    FormatKind::parse_hint(f)
+                        .ok_or_else(|| format!("Unknown format filter '{f}'"))?,
+                ),
+                None => None,
+            };
+            let pages = store.list_pages_filtered(fmt_kind, tag.as_deref());
             if pages.is_empty() {
                 println!("No pages stored in {}.", store.root().display());
                 return Ok(());
             }
             for p in pages {
+                let tag_str = if p.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", p.tags.join(","))
+                };
                 println!(
-                    "{}  {:8}  {:>9} tok  {:>8} B disk  {}",
+                    "{}  {:8}  {:>9} tok  {:>8} B disk  {}{tag_str}",
                     p.id,
                     p.format.as_str(),
                     p.raw_tokens,
